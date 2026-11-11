@@ -6,7 +6,7 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 
-const CACHE = path.join(os.homedir(), '.claude', 'env-inventory.md');
+const CACHE = path.join(process.env.CC_WORKBENCH_HOME || os.homedir(), '.claude', 'env-inventory.md');
 const MAX_AGE = 24 * 3600e3;
 
 function run(cmd, args) {
