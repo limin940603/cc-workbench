@@ -291,9 +291,9 @@ test('状态栏第 2 行：没推的提交、没提交的文件、还在跑的�
   fs.appendFileSync(path.join(repo, 'a.txt'), 'x\ny\n');
   fs.writeFileSync(path.join(repo, 'new.txt'), 'n\n');
   // 刚提交过，不用等缓存过期就是新的数
-  assert.match(run()[1], /^1m 5s │ 2 个提交没推 · 2 个文件没提交 \+2 -0 │ \d+ CLAUDE\.md/);
-  // 窗口窄：数字留着，增删行数和配置数先省
-  assert.equal(run(40)[1], '1m 5s │ 2 个提交没推 · 2 个文件没提交');
+  assert.match(run()[1], /^1m 5s │ 2 个提交没推 · 2 处没提交 \+2 -0 │ \d+ CLAUDE\.md/);
+  // 窗口窄：数字留着，配置数先省（40 列是下限，更窄也按 40 排）
+  assert.equal(run(40)[1], '1m 5s │ 2 个提交没推 · 2 处没提交 +2 -0');
 
   // 工具：成功的不显示，失败的显示次数
   const use = (id, name, input) => line({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name, input }] } });
@@ -314,7 +314,28 @@ test('状态栏第 2 行：没推的提交、没提交的文件、还在跑的�
   assert.doesNotMatch(run()[1], /后台/);
   use('b4', 'Bash', { command: 'sleep 97', run_in_background: true }); result('b4', 'Command running in background with ID: bg333.');
   assert.match(run()[1], /● 后台 1 个在跑/);
+  // 停失败的还在跑，不能从数里去掉；停成了才去掉
+  use('k0', 'TaskStop', { task_id: 'bg333' }); result('k0', 'no such task', true);
+  assert.match(run()[1], /● 后台 1 个在跑/);
+  // 最窄的窗口：没推、没提交、后台、失败四样叠在一起也要收进宽度里，数字一个不少
+  const narrow = run(40)[1];
+  assert.equal(narrow, '2 没推 · 2 没提交 │ ● 后台 1 │ ✗2');
+  assert.ok([...narrow].reduce((w, ch) => w + (ch.codePointAt(0) > 0x2e7f ? 2 : 1), 0) <= 40, narrow);
+  assert.match(run(60)[1], /^1m 5s │ 2 没推 · 2 没提交 │ ● 后台 1 │ ✗2$/);
   use('k1', 'TaskStop', { task_id: 'bg333' }); result('k1', 'stopped');
   assert.doesNotMatch(run()[1], /后台/);
+  // 结束通知写成一组文字块的也认
+  use('b5', 'Bash', { command: 'sleep 96', run_in_background: true }); result('b5', 'Command running in background with ID: bg444.');
+  line({ type: 'user', message: { content: [{ type: 'text', text: '<task-notification>\n<task-id>bg444</task-id>\n<status>completed</status>' }] } });
+  assert.doesNotMatch(run()[1], /后台/);
+  // Claude Code 关掉重开：之前的后台命令随进程没了，不会有结束通知；压缩上下文不算重开
+  use('b6', 'Bash', { command: 'sleep 95', run_in_background: true }); result('b6', 'Command running in background with ID: bg555.');
+  line({ type: 'attachment', attachment: { type: 'hook_success', hookName: 'SessionStart:compact' } });
+  assert.match(run()[1], /● 后台 1 个在跑/);
+  line({ type: 'attachment', attachment: { type: 'hook_success', hookName: 'SessionStart:startup' } });
+  assert.doesNotMatch(run()[1], /后台/);
+  // 配了远端、新分支还没推过：数不出几个没推，单独说一句，不装成"都推了"
+  git(repo, 'checkout', '-q', '-b', 'feature');
+  assert.match(run()[1], /│ 分支没推过 · 2 处没提交/);
   fs.rmSync(tmp, { recursive: true, force: true });
 });

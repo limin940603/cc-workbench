@@ -515,11 +515,15 @@ test('草稿末尾 ++? 回车：当场打开招式库，草稿先收起来让面
   await ui.unmount()
 })
 
-test('系统提示词里多一节：告诉主对话招式库在哪、怎么存', async ($, on) => {
+test('系统提示词里多两节：招式库在哪、怎么存；收尾时"等你定"和"产出物"怎么写', async ($, on) => {
   on('prompt.compose', () => ({ sections: [{ id: 'core', text: '原有内容', scope: 'shared' }] }) as any)
   const r = await ($.prompt as any).compose({ model: 'claude-x', promptModel: 'claude-x', surfaces: ['terminal'], tools: [], outputStyle: null, traits: [] })
-  const mine = (r.sections as { id: string; text: string; scope: string }[]).at(-1)
-  expect(r.sections.length).toBe(2)
+  const added = r.sections as { id: string; text: string; scope: string }[]
+  const mine = added.find(x => x.id === 'cc-copilot:playbooks')
+  expect(added.map(x => x.id)).toEqual(['core', 'cc-copilot:playbooks', 'cc-copilot:wrap'])
+  expect(added.at(-1)?.scope).toBe('session')
+  expect(added.at(-1)?.text).toContain('等你定')
+  expect(added.at(-1)?.text).toContain('产出物')
   expect(mine?.id).toBe('cc-copilot:playbooks')
   expect(mine?.scope).toBe('session')
   expect(mine?.text).toContain('~/.claude/cc-playbooks/')

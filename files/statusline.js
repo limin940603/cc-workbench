@@ -77,7 +77,7 @@ function fmtDur(ms) {
 
 // ---------- 转录增量解析 ----------
 // 解析规则变了就加一：旧缓存整份作废，从头重新解析一次
-const STATE_VERSION = 2;
+const STATE_VERSION = 3;
 function newState() {
   return { v: STATE_VERSION, offset: 0, tools: {}, pending: {}, agents: {}, bg: {}, lastCtx: 0, lastModel: '' };
 }
@@ -116,10 +116,15 @@ function ingest(st, d) {
   // 后台命令跑完（或失败、被停）会带着任务号发一条通知回来：从"还在跑"里去掉。
   // 通知有三种落法：排进队列（queue-operation）、作为附件（queued_command）、直接当一条用户消息。
   // 只认这三处、且"通知"后面紧跟任务号的：工具返回的文件内容里也可能恰好出现这几个字
-  const notice = d.type === 'queue-operation' ? d.content : d.type === 'attachment' ? d.attachment?.prompt : d.type === 'user' ? m?.content : '';
+  // 用户消息的内容有时是一组文字块：只看文字块，工具返回的那种块不看
+  const said = d.type === 'user' ? (Array.isArray(m?.content) ? m.content.filter((b) => b && b.type === 'text').map((b) => b.text).join('\n') : m?.content) : '';
+  const notice = d.type === 'queue-operation' ? d.content : d.type === 'attachment' ? d.attachment?.prompt : said;
   if (typeof notice === 'string' && notice.includes('<task-notification>')) {
     for (const hit of notice.matchAll(/<task-notification>\s*<task-id>([^<\s]+)<\/task-id>/g)) delete st.bg[hit[1]];
   }
+  // Claude Code 关掉重开（或恢复会话）：之前的后台命令和没等到结果的工具都随进程没了，不会再有结束通知。
+  // 压缩上下文（SessionStart:compact）不算，进程还是那个
+  if (d.type === 'attachment' && /^SessionStart:(startup|resume)/.test(d.attachment?.hookName || '')) { st.bg = {}; st.pending = {}; }
   if (!m) return;
   // 后台子代理完成时会以 task-notification 形式回到主会话
   if (d.type === 'user' && typeof m.content === 'string' && m.content.includes('task-notification')) {
@@ -144,8 +149,8 @@ function ingest(st, d) {
         st.agents[b.id] = { type: inp.subagent_type || 'general-purpose', model: inp.model || '', desc: inp.description || '', start: ts, done: false };
       } else {
         st.pending[b.id] = { name: b.name, desc: inp.description || inp.command || inp.file_path || inp.pattern || '', start: ts, bg: !!inp.run_in_background };
-        // 手动停掉的后台命令不会再有"跑完"的通知
-        if (/^(TaskStop|KillShell|KillBash)$/.test(b.name)) delete st.bg[inp.task_id || inp.shell_id || inp.bash_id || ''];
+        // 手动停掉的后台命令不会再有"跑完"的通知：记下要停哪个，等"停成了"的结果回来再去掉（停失败的还在跑）
+        if (/^(TaskStop|KillShell|KillBash)$/.test(b.name)) st.pending[b.id].stop = inp.task_id || inp.shell_id || inp.bash_id || '';
       }
     }
   } else if (d.type === 'user') {
@@ -159,6 +164,7 @@ function ingest(st, d) {
         // 后台命令这时只是"已启动"：按返回里的任务号记下，等结束通知来了再去掉
         const started = p.bg && !b.is_error && /with ID:\s*([A-Za-z0-9_-]+)/.exec(JSON.stringify(b.content || ''));
         if (started) st.bg[started[1]] = { desc: p.desc, start: ts };
+        if (p.stop && !b.is_error) delete st.bg[p.stop];
         delete st.pending[b.tool_use_id];
       }
       const a = st.agents[b.tool_use_id];
@@ -249,17 +255,28 @@ function gitWork(repo) {
   // 用到的时候才加载：不在仓库里的会话根本不需要起进程
   const { spawnSync } = require('child_process');
   // GIT_OPTIONAL_LOCKS=0：只是看一眼，不去占仓库的锁，免得挡住正在跑的 git 命令
-  const git = (...args) => spawnSync('git', ['-C', repo.root, ...args], { encoding: 'utf8', timeout: GIT_TIMEOUT_MS, windowsHide: true, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } });
-  const out = { at: now, stamp, ok: false, ahead: 0, dirty: 0, added: 0, removed: 0 };
+  // 两条命令合用一份时间：状态栏是同步等的，先保住"有没有没提交的"，剩的时间不够就不数增删行了
+  const began = Date.now();
+  const left = () => GIT_TIMEOUT_MS - (Date.now() - began);
+  const git = (...args) => spawnSync('git', ['-C', repo.root, ...args], { encoding: 'utf8', timeout: Math.max(1, left()), windowsHide: true, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } });
+  const out = { at: now, stamp, ok: false, ahead: 0, dirty: 0, added: 0, removed: 0, noUpstream: false };
   const st = git('status', '--porcelain=v2', '--branch');
   if (st.status === 0 && typeof st.stdout === 'string') {
     out.ok = true;
+    let head = '', upstream = '';
     for (const line of st.stdout.split('\n')) {
       const ab = /^# branch\.ab \+(\d+) -\d+/.exec(line);
       if (ab) out.ahead = Number(ab[1]);
+      else if (line.startsWith('# branch.head ')) head = line.slice(14).trim();
+      else if (line.startsWith('# branch.upstream ')) upstream = line.slice(18).trim();
       else if (line && !line.startsWith('#')) out.dirty++;
     }
-    if (out.dirty) {
+    // 配了远端、这个分支却没有上游：提交从没推过，但数不出"几个没推"，要和"0 个没推"分开说。
+    // 压根没配远端的本地仓库没什么可推的，不提
+    let hasRemote = false;
+    try { hasRemote = /^\[remote "/m.test(fs.readFileSync(path.join(repo.git, 'config'), 'utf8')); } catch {}
+    out.noUpstream = hasRemote && !upstream && !!head && head !== '(detached)';
+    if (out.dirty && left() > 300) {
       const diff = git('diff', 'HEAD', '--shortstat');
       const text = diff.status === 0 ? String(diff.stdout) : '';
       out.added = Number(/(\d+) insertion/.exec(text)?.[1] || 0);
@@ -395,12 +412,14 @@ process.stdin.on('end', () => {
   // 查仓库出任何岔子（没装 git、环境不让起进程）都只是少显示这一段
   let work = null;
   try { work = repo ? gitWork(repo) : null; } catch {}
-  // tight：窗口窄时只留数字，"工作区干净"和增删行数先省掉
-  const workText = (tight) => {
+  // tight：窗口窄时只留数字，"工作区干净"和增删行数先省掉；terse：再窄就用最短的说法。
+  // 说"几处"不说"几个文件"：新建的整个文件夹 git 只算一处
+  const workText = (tight, terse) => {
     if (!work) return '';
     const parts = [];
-    if (work.ahead) parts.push(`${work.ahead} 个提交没推`);
-    if (work.dirty) parts.push(`${work.dirty} 个文件没提交` + (!tight && (work.added || work.removed) ? paint('dim', ` +${work.added} -${work.removed}`) : ''));
+    if (work.ahead) parts.push(terse ? `${work.ahead} 没推` : `${work.ahead} 个提交没推`);
+    else if (work.noUpstream && !terse) parts.push('分支没推过');
+    if (work.dirty) parts.push((terse ? `${work.dirty} 没提交` : `${work.dirty} 处没提交`) + (!tight && (work.added || work.removed) ? paint('dim', ` +${work.added} -${work.removed}`) : ''));
     else if (!tight) parts.push(paint('dim', '工作区干净'));
     return parts.join(paint('dim', ' · '));
   };
@@ -409,20 +428,22 @@ process.stdin.on('end', () => {
   // 工具只在失败过的时候出现：调了多少次不帮人做决定，失败了才值得看一眼
   const failed = Object.entries(st.tools).filter(([, t]) => t.err).sort((a, b) => b[1].err - a[1].err);
   const failText = (max) => failed.slice(0, max).map(([n, t]) => paint('dim', n) + paint('red', ` ✗${t.err}`)).join(paint('dim', ' · '));
+  const failSum = failed.reduce((n, [, t]) => n + t.err, 0);
   const cfgText = paint('dim', `${cfg.md} CLAUDE.md · ${cfg.mcp} MCPs · ${cfg.hooks} 钩子`);
   // 窗口窄了按这个顺序省：配置数 → 标题和会话名 → "工作区干净"和增删行数、失败的工具只留前 2 个
+  // → 全用最短的说法、失败次数合成一个数 → 时长。没收尾的那几个数字始终在
   lines.push(fit((lv) => {
     const l2 = [];
     if (who.length && lv < 2) l2.push(who.join(paint('dim', ' · ')));
-    if (dur) l2.push(paint('dim', dur));
-    const w = workText(lv >= 3);
+    if (dur && lv < 5) l2.push(paint('dim', dur));
+    const w = workText(lv >= 3, lv >= 4);
     if (w) l2.push(w);
-    if (bgCount) l2.push(`${paint('cyan', '●')} 后台 ${bgCount} 个在跑`);
-    if (failed.length) l2.push(failText(lv < 3 ? 4 : 2));
+    if (bgCount) l2.push(`${paint('cyan', '●')} 后台 ${bgCount}` + (lv < 4 ? ' 个在跑' : ''));
+    if (failed.length) l2.push(lv < 4 ? failText(lv < 3 ? 4 : 2) : paint('red', `✗${failSum}`));
     if (lv < 1) l2.push(cfgText);
     // 什么都没有（刚开的会话、窄窗口）时至少留配置数，不让这一行空着
     return (l2.length ? l2 : [cfgText]).join(sep);
-  }, 3, budget));
+  }, 5, budget));
 
   // 运行中的工具：长下载/安装在这里能看到已等多久
   const now = Date.now();

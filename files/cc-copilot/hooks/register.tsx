@@ -734,84 +734,159 @@ async function shareWidth($: EngineInterface, cols: number) {
 
 // ---------- 收工卡：回复里"等你定"的事和产出的文件，做成输入框上方能点的按钮 ----------
 // 长报告里这两样最要紧，却最容易被顶出屏幕。只按固定的小标题去取，不调模型；取不到就不显示
-const ASK_HEAD = /等你定|等我定|待你定|待你确认|待确认|需要你定|需要你确认|请你确认|等你确认|等你拍板|要你拍板/
-const FILES_HEAD = /产出物|交付物|产出文件|交付文件/
+const ASK_WORD = '等你定|等我定|待你定|待你确认|待确认|需要你定|需要你确认|需要你决定|请你确认|请你定|请你决定|等你确认|等你决定|等你拍板|要你拍板|你来定'
+const ASK_HEAD = new RegExp(ASK_WORD)
+// "无需待确认""没有等你定的"是在说没有
+const ASK_NONE = /无需|不需要|没有|暂无|不用/
+const NOTHING = /^(?:无|暂无|没有|没有了|不需要|无需|none|n\/a)[。.！!]?$/i
+const FILES_WORD = /^(?:产出物|交付物|产出文件|交付文件)/
 const LIST_ITEM = /^(\s*)(?:\d+[.、)）]|[-*•])\s+(.+)$/
 const SHORT_LINK = /[\\/]\.claude[\\/]o[\\/][0-9a-f]+/
+// 卡片上最多排几条；回复里再多也照实数，只是不全做成按钮
 const MAX_ASKS = 5
 const MAX_FILES = 24
 const unmark = (t: string) => t.replace(/\*\*|__|`/g, '').replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').trim()
 
-// 一行是不是小标题：# 开头、整行加粗，或很短且以冒号结尾。是就返回标题文字
+// 一行是不是小标题：# 开头、整行加粗（后面可以跟一个括号说明），或不长且以冒号结尾。是就返回标题文字。
+// 缩进的行是上一条的补充（"  说明："），不是小标题
 function headingOf(line: string) {
+  if (/^\s{2,}/.test(line)) return null
   const t = line.trim()
-  const m = /^#{1,6}\s+(.+)$/.exec(t) ?? /^\*\*([^*]+)\*\*[:：]?$/.exec(t) ?? ([...t].length <= 20 ? /^([^\s\d\-*•#`|>].*)[:：]$/.exec(t) : null)
+  const m = /^#{1,6}\s+(.+)$/.exec(t) ?? /^\*\*([^*]+)\*\*\s*(?:[（(][^）)]*[）)])?\s*[:：]?$/.exec(t) ?? ([...t].length <= 40 ? /^([^\s\d\-*•#`|>].*)[:：]$/.exec(t) : null)
   return m ? unmark(m[1]!) : null
 }
+const isAskHead = (head: string) => ASK_HEAD.test(head) && !ASK_NONE.test(head) && [...head].length <= 30
 
-// "等你定"小标题下面的那几条。只要和第一条缩进一样的条目，缩得更深的是上一条的补充说明
+// "小红书名额等你定：…"留下"小红书名额"；"还等你定""只剩一件事等你定""等你定的三件事"什么都不留
+function subjectOf(head: string) {
+  const [before = '', after = ''] = head.split(ASK_HEAD)
+  const lead = before.replace(/^(?:还有|只剩|还剩|另有|有|还)?[一两二三四五六七八九十\d]*(?:件事|件|处|项|条)?$/, '')
+  const tail = after.replace(/^的?[一两二三四五六七八九十\d\s]*(?:件事|件|处|项|条)?$/, '')
+  return (lead + tail).trim()
+}
+
+// 回复里等用户定的事。三种写法都认（都是从真实回复里量出来的）：
+// "等你定"小标题下面的清单；清单里的一条"- **等你定的**："下面再缩进的清单；一行写完的"**等你定**：要不要登录。"
+// 只要和第一条缩进一样的条目，缩得更深的是上一条的补充说明
 function asksOf(answer: string) {
   const out: string[] = []
+  const push = (text: string) => {
+    const t = unmark(text)
+    if (t && !NOTHING.test(t) && !out.includes(t)) out.push(t)
+  }
   let inside = false
   let fenced = false
   let indent = -1
   for (const line of answer.split('\n')) {
     if (/^\s*```/.test(line)) fenced = !fenced
     if (fenced) continue
-    const head = headingOf(line)
-    if (head !== null) {
-      inside = ASK_HEAD.test(head)
+    const item = LIST_ITEM.exec(line)
+    // 去掉清单符号再看：这一行可能是"- **等你定的**："这种写在清单里的小标题，也可能是一行写完的
+    const body = item ? item[2]! : line
+    const head = headingOf(item ? body.trim() : line)
+    if (head !== null && (!item || isAskHead(head))) {
+      inside = isAskHead(head)
       indent = -1
       continue
     }
-    const item = inside ? LIST_ITEM.exec(line) : null
-    if (!item) continue
+    const inline = /^([^：:]{2,18})[:：]\s*(\S.*)$/.exec(unmark(body))
+    if (inline && isAskHead(inline[1]!) && !(inside && item && indent >= 0 && item[1]!.length === indent)) {
+      const subject = subjectOf(inline[1]!)
+      if (!NOTHING.test(inline[2]!.trim())) push(subject.length >= 2 ? `${subject}：${inline[2]}` : inline[2]!)
+      inside = false
+      continue
+    }
+    if (!inside || !item) continue
     if (indent < 0) indent = item[1]!.length
-    if (item[1]!.length === indent) out.push(unmark(item[2]!))
+    if (item[1]!.length === indent) push(item[2]!)
   }
-  return out.slice(0, MAX_ASKS)
+  return out.slice(0, 20)
 }
 
-// "产出物"小标题到回复结尾（或下一个 # 标题）之间提到的本机路径
+// 按钮和侧栏上用的短说法：一条里的第一句
+function askLabel(ask: string) {
+  const cut = /^(.{6,}?[？?])/.exec(ask) ?? /^(.{6,}?)[。；;]/.exec(ask)
+  return (cut?.[1] ?? ask).replace(/[。.；;]+$/, '')
+}
+
+const countOf = (text: string, re: RegExp) => (text.match(re) ?? []).length
+
+// 回复里写的路径 → 能交给系统的路径。句末标点去掉；右括号只有前面没有配对的左括号时才算句子的
+function tidyPath(raw: string, home: string) {
+  let path = raw.trim().replace(/^file:\/\//, '')
+  try {
+    path = decodeURIComponent(path)
+  } catch {
+    // 不是合法的转义就按原样用
+  }
+  path = path.replace(/^~(?=[\\/])/, home).replace(/:\d+(?::\d+)?$/, '')
+  for (;;) {
+    const last = path.at(-1) ?? ''
+    if (/[.,;:。，；：、」"'”’]/.test(last)) path = path.slice(0, -1)
+    else if (/[)）]/.test(last) && countOf(path, /[(（]/g) < countOf(path, /[)）]/g)) path = path.slice(0, -1)
+    else break
+  }
+  if (path.length > 3) path = path.replace(/[\\/]+$/, '')
+  return (path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(path)) && path.length >= 2 ? path : ''
+}
+
+// "产出物"那一行（常带括号说明："产出物（链接是手写的）："）到回复结尾或下一个 # 标题之间提到的本机路径。
+// 回复里提到好几次"产出物"时取最后一处：交付清单在结尾
 function pathsOf(answer: string, home: string) {
   const lines = answer.split('\n')
-  const start = lines.findIndex(l => FILES_HEAD.test(headingOf(l) ?? ''))
+  const isHead = (l: string) => {
+    if (/^\s{2,}/.test(l)) return false
+    const t = unmark(l.trim().replace(/^#{1,6}\s+/, '').replace(/^[-*•]\s+/, ''))
+    return FILES_WORD.test(t) && [...t].length <= 80
+  }
+  let start = -1
+  let inFence = false
+  lines.forEach((l, i) => {
+    if (/^\s*```/.test(l)) inFence = !inFence
+    else if (!inFence && isHead(l)) start = i
+  })
   if (start < 0) return []
   const found: { path: string; label: string | null }[] = []
   const add = (raw: string, label: string | null = null) => {
-    let path = raw.trim().replace(/^file:\/\//, '')
-    try {
-      path = decodeURIComponent(path)
-    } catch {
-      // 不是合法的转义就按原样用
-    }
-    // 去掉 ~、行号（a.ts:12）、句末标点、结尾的斜杠
-    path = path.replace(/^~(?=[\\/])/, home).replace(/:\d+(?::\d+)?$/, '').replace(/[.,;:。，；：、）)」]+$/, '')
-    if (path.length > 3) path = path.replace(/[\\/]+$/, '')
-    if (!(path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(path)) || path.length < 2) return
-    if (!found.some(f => f.path === path)) found.push({ path, label })
+    const path = tidyPath(raw, home)
+    if (path && !found.some(f => f.path === path)) found.push({ path, label })
   }
-  for (const line of lines.slice(start + 1)) {
-    if (/^#{1,6}\s/.test(line.trim())) break
+  let fenced = false
+  for (const [i, line] of lines.slice(start).entries()) {
+    if (/^\s*```/.test(line)) {
+      fenced = !fenced
+      continue
+    }
+    if (i > 0 && !fenced && /^#{1,6}\s/.test(line.trim())) break
     // 链接脚本的输出：file:///…  名字。"所在文件夹"那几行是给人点开目录用的，不算产出
     const link = /^\s*(?:[-*]\s+)?(file:\/\/\S+)\s{2,}(.+)$/.exec(line)
     if (link) {
       if (!/所在文件夹/.test(link[2]!)) add(link[1]!, link[2]!.trim())
       continue
     }
+    if (fenced) {
+      // 代码块里只认"整行就是一个路径"的（原样贴的清单）；命令示例里的路径（cat /tmp/x）不是产出
+      const whole = /^\s*(?:[-*]\s+)?((?:~?\/|[A-Za-z]:[\\/])\S.*)$/.exec(line)
+      if (whole && !/\s{2,}|\s[-|>&<]/.test(whole[1]!)) add(whole[1]!)
+      continue
+    }
     for (const m of line.matchAll(/`((?:~?\/|[A-Za-z]:[\\/])[^`\n]+)`/g)) add(m[1]!)
     let rest = line.replace(/`[^`\n]*`/g, ' ')
-    for (const m of rest.matchAll(/\]\(((?:file:\/\/)?\/[^)\s]+)\)/g)) add(m[1]!)
-    rest = rest.replace(/\]\([^)]*\)/g, ' ')
-    for (const m of rest.matchAll(/(?:^|[\s（(：:「])((?:\/Users|\/Volumes|\/home|\/tmp|\/private|\/opt|~)\/[^\s`，。；（(）)」]+)/g)) add(m[1]!)
+    for (const m of rest.matchAll(/\]\(((?:file:\/\/)?~?\/(?:[^()\s]|\([^()\s]*\))+)\)/g)) add(m[1]!)
+    rest = rest.replace(/\]\((?:[^()]|\([^()]*\))*\)/g, ' ')
+    for (const m of rest.matchAll(/(^|[\s（(：:「|])((?:\/Users|\/Volumes|\/home|\/tmp|\/private|\/opt|~)\/[^\s`，。；（(）)」|]+|[A-Za-z]:\\[^\s`，。；（(）)」|]+)/g)) {
+      // 裸写的路径遇到空格和括号就断了，半截可能恰好是另一个真文件：看着像被截断的宁可不要
+      const after = rest.slice(m.index + m[0].length)
+      const next = /^ (\S+)/.exec(after)?.[1] ?? ''
+      if (/[\\/]/.test(next) && !/^(?:~?\/|[A-Za-z]:[\\/]|file:)/.test(next)) continue
+      if (/^[（(][^）)\s]*[）)][^\s，。；、]/.test(after)) continue
+      add(m[2]!)
+    }
   }
-  // 短链接（~/.claude/o/…）只是为了好点；同一节里列了真实路径就用真实路径
-  const real = found.filter(f => !SHORT_LINK.test(f.path))
-  return real.length ? real : found
+  return found
 }
 
 const baseName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path
-const parentName = (path: string) => path.split(/[\\/]/).filter(Boolean).slice(-2, -1)[0] ?? ''
 
 // 这一轮主对话用写文件、改文件的工具动过的文件；每轮开始清空
 let touched: string[] = []
@@ -819,19 +894,33 @@ let touched: string[] = []
 async function buildWrap($: EngineInterface, answer: string, edited: readonly string[]): Promise<Wrap | null> {
   const home = ((await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE')) ?? '').replace(/[\\/]+$/, '')
   const listed = pathsOf(answer, home)
-  const all = [...listed, ...edited.filter(path => !listed.some(f => f.path === path)).map(path => ({ path, label: null as string | null }))].slice(0, MAX_FILES)
+  const all = [...listed, ...edited.map(path => ({ path, label: null as string | null }))]
   const files: WrapFile[] = []
+  const at = new Map<string, number>()
   for (const f of all) {
+    if (files.length >= MAX_FILES) break
     // 回复里写了但盘上没有的（写错了、已经挪走了）不做成按钮：点了打不开比没有更糟
     if (!(await $.fs.exists(f.path).catch(() => false))) continue
-    const kind = await $.fs.stat(f.path).then(st => st.kind, () => 'file' as const)
-    files.push({ path: f.path, label: (f.label ?? baseName(f.path)).replace(/[\\/]+$/, '') + (kind === 'dir' ? '/' : ''), isDir: kind === 'dir' })
+    const st = await $.fs.stat(f.path, { resolve: true }).catch(() => null)
+    // 短链接和完整路径常常各列一遍：按它们最后指向的地方认，同一个文件只留一个按钮，路径用真的那个
+    const real = st?.realPath ?? f.path
+    const isShort = SHORT_LINK.test(f.path)
+    const had = at.get(real)
+    if (had !== undefined) {
+      if (!isShort) files[had]!.path = f.path
+      continue
+    }
+    const isDir = st?.kind === 'dir'
+    at.set(real, files.length)
+    files.push({ path: isShort ? real : f.path, label: (f.label ?? baseName(real)).replace(/[\\/]+$/, '') + (isDir ? '/' : ''), isDir })
   }
-  // 重名的带上上一级目录，不然分不清点的是哪个。先数完再改：边数边改，后一个就看不到重名了
-  const seen = new Map<string, number>()
-  for (const f of files) seen.set(f.label, (seen.get(f.label) ?? 0) + 1)
-  for (const f of files) {
-    if ((seen.get(f.label) ?? 0) > 1) f.label = `${parentName(f.path)}/${f.label}`
+  // 重名的往上带目录，带到分得清为止
+  for (let depth = 2; depth <= 6; depth++) {
+    const seen = new Map<string, number>()
+    for (const f of files) seen.set(f.label, (seen.get(f.label) ?? 0) + 1)
+    const same = files.filter(f => (seen.get(f.label) ?? 0) > 1)
+    if (!same.length) break
+    for (const f of same) f.label = f.path.split(/[\\/]/).filter(Boolean).slice(-depth).join('/') + (f.isDir ? '/' : '')
   }
   const asks = asksOf(answer)
   if (!asks.length && !files.length) return null
@@ -842,21 +931,27 @@ async function buildWrap($: EngineInterface, answer: string, edited: readonly st
 
 // 点了"等你定"的某一条：把"关于「…」："放进输入框，接着打答复就行。输入框里已经有字就接在后面，不盖掉
 async function answerAsk($: EngineInterface, ask: string) {
-  const lead = `关于「${clipW(ask.replace(/[。.；;]+$/, ''), 60)}」：`
+  const lead = `关于「${clipW(askLabel(ask), 60)}」：`
+  // 只往后接，不读出来再整段写回：读和写之间用户打的字不能被盖掉。读一下只为了决定要不要先换行
   const now = (await $.prompt.read()).text
-  await $.prompt.fill({ text: now.trim() ? `${now.replace(/\s+$/, '')}\n${lead}` : lead, mode: 'replace' })
+  const filled = await $.prompt.fill({ text: (now && !/\n$/.test(now) ? '\n' : '') + lead, mode: 'append' })
+  if (!filled.isFilled) $.ui.toast('输入框现在写不进去，稍后再点一次')
 }
 
 // 点了某个文件：在访达（资源管理器）里选中它；文件夹直接打开
 async function reveal($: EngineInterface, file: WrapFile) {
   const isWindows = (await $.env.get('OS')) === 'Windows_NT'
+  // 点的时候再看一眼它到底是什么、最后指向哪：卡片做好以后目标可能换了，链接后面也可能是个应用包
+  const st = await $.fs.stat(file.path, { resolve: true }).catch(() => null)
+  const target = st?.realPath ?? file.path
+  const isDir = st ? st.kind === 'dir' : file.isDir
   // 名字带扩展名的文件夹可能是应用包（Foo.app），open 它等于启动它。路径是从回复里取的，只选中、不打开
-  const canEnter = file.isDir && !/\.[A-Za-z0-9]+$/.test(baseName(file.path))
+  const canEnter = isDir && !/\.[A-Za-z0-9]+$/.test(baseName(target))
   const argv = isWindows
-    ? ['explorer.exe', file.isDir ? file.path : `/select,${file.path}`]
+    ? ['explorer.exe', isDir ? file.path : `/select,${file.path}`]
     : (await $.fs.exists('/usr/bin/open').catch(() => false))
-      ? canEnter ? ['open', file.path] : ['open', '-R', file.path]
-      : ['xdg-open', file.isDir ? file.path : file.path.replace(/\/[^/]*$/, '') || '/']
+      ? canEnter ? ['open', target] : ['open', '-R', target]
+      : ['xdg-open', canEnter ? target : target.replace(/\/[^/]*$/, '') || '/']
   try {
     const r = await $.process.run(argv, { timeoutMs: 8000 })
     // 资源管理器打开成功也会返回 1，不能按退出码判断
@@ -888,10 +983,11 @@ const firstLine = (answer: string) => unmark(answer.split('\n').map(l => l.repla
 const lastLine = (answer: string) => unmark(answer.trim().split('\n').pop() ?? '')
 
 function sidebarOf(answer: string, asks: readonly string[]): Sidebar {
-  if (asks.length) return { text: `等你定 ${asks.length} 件 · ${clipW(asks[0]!.replace(/[。.；;]+$/, ''), 36)}`, icon: 'hand.raised.fill', color: '#F5A623', priority: 6 }
+  if (asks.length) return { text: `等你定 ${asks.length} 件 · ${clipW(askLabel(asks[0]!), 36)}`, icon: 'hand.raised.fill', color: '#F5A623', priority: 6 }
   // 最后一句是问句：多半在等一句答复
   if (/[?？]\s*$/.test(lastLine(answer))) return { text: `等你回复 · ${clipW(lastLine(answer), 40)}`, icon: 'questionmark.circle.fill', color: '#F5A623', priority: 6 }
-  return { text: `做完了 · ${clipW(firstLine(answer), 40)}`, icon: 'checkmark.circle.fill', color: '#34C759', priority: 3 }
+  // 其余的只说"回复了"：这一句是做成了还是卡住了，靠一句话猜不准，绿色的"做完了"会让人放心地略过一个其实没做成的窗口
+  return { text: `已回复 · ${clipW(firstLine(answer), 40)}`, icon: 'text.bubble', color: '#8E8E93', priority: 3 }
 }
 
 // 在 cmux 的图形窗口里看这一轮改了什么
@@ -924,6 +1020,14 @@ const SAVE_RULE = {
   scope: 'session',
   text: `# 招式库
 用户说"把这条存进招式库"（或"存成招式""收藏这个提示词"）时：在 ~/${OWN_DIR}/ 新建 <名称>.md，格式照同目录的 _说明.md（开头几行写 名称、何时用、别名、出处，后面是提示词正文，要用户自己填的地方用【】标出）。"何时用"写成"什么情况下该想起这一招"。存之前看有没有重名的；原文里的客户名、密钥、手机号这类内容不要存进去。存完告诉用户：名称、什么时候会用到、点名的写法（草稿末尾打 ++名称）。`,
+} as const
+
+// 收工卡是按小标题去取的；告诉助手收尾时这两样怎么写，取得到的回复才多（实测没约定时"等你定"只取得到四成）
+const WRAP_RULE = {
+  id: 'cc-copilot:wrap',
+  scope: 'session',
+  text: `# 收尾写法
+一轮做完、回复里有要用户拍板的事时：单独起一个小标题「等你定」，下面列成编号清单，一条一件，每条第一句就是要定的事。没有就不写这个小标题。交付了文件时：在回复末尾的小标题「产出物」下面，每个文件一行写完整路径。`,
 } as const
 
 // 输入框里按 ctrl+x e：没在跑就增强当前草稿，在跑就取消
@@ -1047,7 +1151,7 @@ export const register: Register = on => {
   // 让主对话里的 Claude 知道招式库在哪、怎么存：用户看到好提示词（原文、截图、文章都行）说一句"存进招式库"就能存
   on('prompt.compose', async (_$, e, next) => {
     const composed = await next(e)
-    return { sections: [...composed.sections, SAVE_RULE] }
+    return { sections: [...composed.sections, SAVE_RULE, WRAP_RULE] }
   })
 
   on('command.run', { command: 'playbooks' }, async $ => {
@@ -1068,8 +1172,10 @@ export const register: Register = on => {
       briefs.set(String(call.description ?? ''), String(call.prompt ?? ''))
     }
     const result = await next(e)
-    // 主对话写过、改过的文件记下来，轮次结束时放到收工卡上；被拦下没写成的不算
-    if (call.agentId === undefined && /^(Write|Edit|MultiEdit|NotebookEdit)$/.test(call.tool) && !(result as { deny?: unknown } | undefined)?.deny) {
+    // 主对话写过、改过的文件记下来，轮次结束时放到收工卡上；被拦下的、工具自己报错没写成的不算
+    const r = result as { deny?: unknown; isError?: unknown; result?: { isError?: unknown } } | undefined
+    const isWritten = !(r?.deny || r?.isError || r?.result?.isError)
+    if (call.agentId === undefined && /^(Write|Edit|MultiEdit|NotebookEdit)$/.test(call.tool) && isWritten) {
       const path = String(call.file_path ?? call.notebook_path ?? '')
       if (path && !touched.includes(path)) touched.push(path)
     }
@@ -1226,10 +1332,12 @@ export const register: Register = on => {
     const card = await read($, wrap)
     // 收工卡：等你定的事（数字键直接选），文件一排；放不下的文件收成 +N
     const room = Math.max(20, cols - 10)
-    const askLabels = card?.asks.map((ask, i) => `${i + 1} ${ask.replace(/[。.；;]+$/, '')}`) ?? []
+    const shownAsks = card?.asks.slice(0, MAX_ASKS) ?? []
+    const moreAsks = (card?.asks.length ?? 0) - shownAsks.length
+    const askLabels = shownAsks.map((ask, i) => `${i + 1} ${askLabel(ask)}`)
     // 一行放得下就排一行；放不下就一条一行，不把要你拍板的话截成半句
     const asksInRow = fitCount(askLabels, room) === askLabels.length
-    const fileLabels = card?.files.map(f => clipW(f.label, 28)) ?? []
+    const fileLabels = card?.files.map(f => clipW(f.label, 40)) ?? []
     const shownFiles = fitCount(fileLabels, room - (card?.hasDiff ? 12 : 0) - 5)
     // 点了 +N：文件按宽度排成几行，一个都不藏
     const fileRows: number[][] = []
@@ -1244,22 +1352,23 @@ export const register: Register = on => {
     const toggleFiles = () => update($, wrap, w => (w ? { ...w, isAllFiles: !w.isAllFiles } : w))
     const wrapRows = card ? (
       <Box flexDirection="column">
-        {card.asks.length && asksInRow ? (
+        {shownAsks.length && asksInRow ? (
           <Box gap={1}>
             <Text color="yellow">等你定</Text>
-            {card.asks.map((ask, i) => (
+            {shownAsks.map((ask, i) => (
               <Button key={`ask-${i}`} label={askLabels[i]!} hotkey={String(i + 1)} onPress={() => answerAsk($, ask)} />
             ))}
           </Box>
         ) : null}
-        {card.asks.length && !asksInRow
-          ? card.asks.map((ask, i) => (
+        {shownAsks.length && !asksInRow
+          ? shownAsks.map((ask, i) => (
               <Box gap={1}>
                 <Text color="yellow">{i === 0 ? '等你定' : '      '}</Text>
                 <Button key={`ask-${i}`} label={clipW(askLabels[i]!, room - 4)} hotkey={String(i + 1)} onPress={() => answerAsk($, ask)} />
               </Box>
             ))
           : null}
+        {moreAsks > 0 ? <Text dimColor>       还有 {moreAsks} 条在回复里</Text> : null}
         {fileRows.map((row, r) => (
           <Box gap={1}>
             <Text dimColor>{r === 0 ? '文件  ' : '      '}</Text>
