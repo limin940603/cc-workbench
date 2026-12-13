@@ -12,7 +12,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { AgentTrack, Busy, Playbook, Prefs, Style } from '../types'
+import type { AgentTrack, Busy, Playbook, Prefs, Style, Wrap, WrapFile } from '../types'
 
 const suggestion = atom({ plugin: 'cc-copilot', key: 'suggestion' } as const, null as string | null)
 const busy = atom({ plugin: 'cc-copilot', key: 'busy' } as const, null as Busy)
@@ -28,6 +28,7 @@ const skipped = atom({ plugin: 'cc-copilot', key: 'skipped' } as const, [] as st
 const ready = atom({ plugin: 'cc-copilot', key: 'ready' } as const, null as string | null)
 // "下一步"有没有真的显示成输入框里的灰字；没显示就不提示 Tab
 const tabOk = atom({ plugin: 'cc-copilot', key: 'tabOk' } as const, true)
+const wrap = atom({ plugin: 'cc-copilot', key: 'wrap' } as const, null as Wrap | null)
 
 const STYLES: readonly { id: Style; label: string; rule: string }[] = [
   {
@@ -731,6 +732,191 @@ async function shareWidth($: EngineInterface, cols: number) {
   await $.fs.write(`${tmp}/cc-statusline-cols-${id}.json`, JSON.stringify({ cols }))
 }
 
+// ---------- 收工卡：回复里"等你定"的事和产出的文件，做成输入框上方能点的按钮 ----------
+// 长报告里这两样最要紧，却最容易被顶出屏幕。只按固定的小标题去取，不调模型；取不到就不显示
+const ASK_HEAD = /等你定|等我定|待你定|待你确认|待确认|需要你定|需要你确认|请你确认|等你确认|等你拍板|要你拍板/
+const FILES_HEAD = /产出物|交付物|产出文件|交付文件/
+const LIST_ITEM = /^(\s*)(?:\d+[.、)）]|[-*•])\s+(.+)$/
+const SHORT_LINK = /[\\/]\.claude[\\/]o[\\/][0-9a-f]+/
+const MAX_ASKS = 5
+const MAX_FILES = 24
+const unmark = (t: string) => t.replace(/\*\*|__|`/g, '').replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').trim()
+
+// 一行是不是小标题：# 开头、整行加粗，或很短且以冒号结尾。是就返回标题文字
+function headingOf(line: string) {
+  const t = line.trim()
+  const m = /^#{1,6}\s+(.+)$/.exec(t) ?? /^\*\*([^*]+)\*\*[:：]?$/.exec(t) ?? ([...t].length <= 20 ? /^([^\s\d\-*•#`|>].*)[:：]$/.exec(t) : null)
+  return m ? unmark(m[1]!) : null
+}
+
+// "等你定"小标题下面的那几条。只要和第一条缩进一样的条目，缩得更深的是上一条的补充说明
+function asksOf(answer: string) {
+  const out: string[] = []
+  let inside = false
+  let fenced = false
+  let indent = -1
+  for (const line of answer.split('\n')) {
+    if (/^\s*```/.test(line)) fenced = !fenced
+    if (fenced) continue
+    const head = headingOf(line)
+    if (head !== null) {
+      inside = ASK_HEAD.test(head)
+      indent = -1
+      continue
+    }
+    const item = inside ? LIST_ITEM.exec(line) : null
+    if (!item) continue
+    if (indent < 0) indent = item[1]!.length
+    if (item[1]!.length === indent) out.push(unmark(item[2]!))
+  }
+  return out.slice(0, MAX_ASKS)
+}
+
+// "产出物"小标题到回复结尾（或下一个 # 标题）之间提到的本机路径
+function pathsOf(answer: string, home: string) {
+  const lines = answer.split('\n')
+  const start = lines.findIndex(l => FILES_HEAD.test(headingOf(l) ?? ''))
+  if (start < 0) return []
+  const found: { path: string; label: string | null }[] = []
+  const add = (raw: string, label: string | null = null) => {
+    let path = raw.trim().replace(/^file:\/\//, '')
+    try {
+      path = decodeURIComponent(path)
+    } catch {
+      // 不是合法的转义就按原样用
+    }
+    // 去掉 ~、行号（a.ts:12）、句末标点、结尾的斜杠
+    path = path.replace(/^~(?=[\\/])/, home).replace(/:\d+(?::\d+)?$/, '').replace(/[.,;:。，；：、）)」]+$/, '')
+    if (path.length > 3) path = path.replace(/[\\/]+$/, '')
+    if (!(path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(path)) || path.length < 2) return
+    if (!found.some(f => f.path === path)) found.push({ path, label })
+  }
+  for (const line of lines.slice(start + 1)) {
+    if (/^#{1,6}\s/.test(line.trim())) break
+    // 链接脚本的输出：file:///…  名字。"所在文件夹"那几行是给人点开目录用的，不算产出
+    const link = /^\s*(?:[-*]\s+)?(file:\/\/\S+)\s{2,}(.+)$/.exec(line)
+    if (link) {
+      if (!/所在文件夹/.test(link[2]!)) add(link[1]!, link[2]!.trim())
+      continue
+    }
+    for (const m of line.matchAll(/`((?:~?\/|[A-Za-z]:[\\/])[^`\n]+)`/g)) add(m[1]!)
+    let rest = line.replace(/`[^`\n]*`/g, ' ')
+    for (const m of rest.matchAll(/\]\(((?:file:\/\/)?\/[^)\s]+)\)/g)) add(m[1]!)
+    rest = rest.replace(/\]\([^)]*\)/g, ' ')
+    for (const m of rest.matchAll(/(?:^|[\s（(：:「])((?:\/Users|\/Volumes|\/home|\/tmp|\/private|\/opt|~)\/[^\s`，。；（(）)」]+)/g)) add(m[1]!)
+  }
+  // 短链接（~/.claude/o/…）只是为了好点；同一节里列了真实路径就用真实路径
+  const real = found.filter(f => !SHORT_LINK.test(f.path))
+  return real.length ? real : found
+}
+
+const baseName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path
+const parentName = (path: string) => path.split(/[\\/]/).filter(Boolean).slice(-2, -1)[0] ?? ''
+
+// 这一轮主对话用写文件、改文件的工具动过的文件；每轮开始清空
+let touched: string[] = []
+
+async function buildWrap($: EngineInterface, answer: string, edited: readonly string[]): Promise<Wrap | null> {
+  const home = ((await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE')) ?? '').replace(/[\\/]+$/, '')
+  const listed = pathsOf(answer, home)
+  const all = [...listed, ...edited.filter(path => !listed.some(f => f.path === path)).map(path => ({ path, label: null as string | null }))].slice(0, MAX_FILES)
+  const files: WrapFile[] = []
+  for (const f of all) {
+    // 回复里写了但盘上没有的（写错了、已经挪走了）不做成按钮：点了打不开比没有更糟
+    if (!(await $.fs.exists(f.path).catch(() => false))) continue
+    const kind = await $.fs.stat(f.path).then(st => st.kind, () => 'file' as const)
+    files.push({ path: f.path, label: (f.label ?? baseName(f.path)).replace(/[\\/]+$/, '') + (kind === 'dir' ? '/' : ''), isDir: kind === 'dir' })
+  }
+  // 重名的带上上一级目录，不然分不清点的是哪个。先数完再改：边数边改，后一个就看不到重名了
+  const seen = new Map<string, number>()
+  for (const f of files) seen.set(f.label, (seen.get(f.label) ?? 0) + 1)
+  for (const f of files) {
+    if ((seen.get(f.label) ?? 0) > 1) f.label = `${parentName(f.path)}/${f.label}`
+  }
+  const asks = asksOf(answer)
+  if (!asks.length && !files.length) return null
+  // 图形窗口看改动是 cmux 的本事；这一轮确实动过文件才给这个按钮
+  const hasDiff = edited.length > 0 && !!(await $.env.get('CMUX_WORKSPACE_ID'))
+  return { asks, files, hasDiff }
+}
+
+// 点了"等你定"的某一条：把"关于「…」："放进输入框，接着打答复就行。输入框里已经有字就接在后面，不盖掉
+async function answerAsk($: EngineInterface, ask: string) {
+  const lead = `关于「${clipW(ask.replace(/[。.；;]+$/, ''), 60)}」：`
+  const now = (await $.prompt.read()).text
+  await $.prompt.fill({ text: now.trim() ? `${now.replace(/\s+$/, '')}\n${lead}` : lead, mode: 'replace' })
+}
+
+// 点了某个文件：在访达（资源管理器）里选中它；文件夹直接打开
+async function reveal($: EngineInterface, file: WrapFile) {
+  const isWindows = (await $.env.get('OS')) === 'Windows_NT'
+  const argv = isWindows
+    ? ['explorer.exe', file.isDir ? file.path : `/select,${file.path}`]
+    : (await $.fs.exists('/usr/bin/open').catch(() => false))
+      ? file.isDir ? ['open', file.path] : ['open', '-R', file.path]
+      : ['xdg-open', file.isDir ? file.path : file.path.replace(/\/[^/]*$/, '') || '/']
+  try {
+    const r = await $.process.run(argv, { timeoutMs: 8000 })
+    // 资源管理器打开成功也会返回 1，不能按退出码判断
+    if (r.exitCode !== 0 && !isWindows) $.ui.toast(`打不开 ${file.label}：${clip(r.stderr.trim() || `退出码 ${r.exitCode}`, 80)}`)
+  } catch (err) {
+    $.ui.toast(`打不开 ${file.label}：${clip(String(err), 80)}`)
+  }
+}
+
+// ---------- cmux 侧栏：告诉左边的会话列表，这个窗口现在是在等人还是做完了 ----------
+// cmux 自己会显示"在跑"和最近一步动作，也会在轮次结束时发通知；它不知道的是这条回复里有没有等用户定的事。
+// 不在 cmux 里（没有 CMUX_WORKSPACE_ID）时什么都不做
+const SIDEBAR_KEY = 'cc_copilot'
+type Sidebar = { text: string; icon: string; color: string; priority: number }
+async function sidebar($: EngineInterface, state: Sidebar | null) {
+  const workspace = await $.env.get('CMUX_WORKSPACE_ID')
+  if (!workspace) return
+  const cli = (await $.env.get('CMUX_BUNDLED_CLI_PATH')) ?? 'cmux'
+  const args = state
+    ? ['set-status', SIDEBAR_KEY, state.text, '--workspace', workspace, '--icon', state.icon, '--color', state.color, '--priority', String(state.priority)]
+    : ['clear-status', SIDEBAR_KEY, '--workspace', workspace]
+  await $.process.run([cli, ...args], { timeoutMs: 3000 })
+}
+// cmux 没开着、或者版本不认这条命令，都不该影响对话本身：侧栏少一行字而已
+const tellSidebar = ($: EngineInterface, state: Sidebar | null) => void sidebar($, state).catch(() => {})
+
+// 回复的第一句话，给侧栏当摘要
+const firstLine = (answer: string) => unmark(answer.split('\n').map(l => l.replace(/^[#>\-*\s]+/, '').trim()).find(Boolean) ?? '')
+const lastLine = (answer: string) => unmark(answer.trim().split('\n').pop() ?? '')
+
+function sidebarOf(answer: string, asks: readonly string[]): Sidebar {
+  if (asks.length) return { text: `等你定 ${asks.length} 件 · ${clipW(asks[0]!.replace(/[。.；;]+$/, ''), 36)}`, icon: 'hand.raised.fill', color: '#F5A623', priority: 6 }
+  // 最后一句是问句：多半在等一句答复
+  if (/[?？]\s*$/.test(lastLine(answer))) return { text: `等你回复 · ${clipW(lastLine(answer), 40)}`, icon: 'questionmark.circle.fill', color: '#F5A623', priority: 6 }
+  return { text: `做完了 · ${clipW(firstLine(answer), 40)}`, icon: 'checkmark.circle.fill', color: '#34C759', priority: 3 }
+}
+
+// 在 cmux 的图形窗口里看这一轮改了什么
+async function showDiff($: EngineInterface) {
+  const workspace = await $.env.get('CMUX_WORKSPACE_ID')
+  if (!workspace) return
+  const cli = (await $.env.get('CMUX_BUNDLED_CLI_PATH')) ?? 'cmux'
+  try {
+    const r = await $.process.run([cli, 'diff', '--last-turn', '--workspace', workspace, '--title', '这一轮的改动'], { timeoutMs: 10_000 })
+    if (r.exitCode !== 0) $.ui.toast(`改动窗口没打开：${clip((r.stderr || r.stdout).trim(), 80)}`)
+  } catch (err) {
+    $.ui.toast(`改动窗口没打开：${clip(String(err), 80)}`)
+  }
+}
+
+// 一排按钮里放得下几个：每个按钮比文字多占 4 格（两边的方括号和空格），按钮之间再隔 1 格
+function fitCount(labels: readonly string[], budget: number) {
+  let used = 0
+  let n = 0
+  for (const label of labels) {
+    used += widthOf(label) + 5
+    if (used > budget) break
+    n += 1
+  }
+  return n
+}
+
 const SAVE_RULE = {
   id: 'cc-copilot:playbooks',
   scope: 'session',
@@ -879,6 +1065,27 @@ export const register: Register = on => {
     } else if (call.tool === 'Agent' || call.tool === 'Task') {
       briefs.set(String(call.description ?? ''), String(call.prompt ?? ''))
     }
+    const result = await next(e)
+    // 主对话写过、改过的文件记下来，轮次结束时放到收工卡上；被拦下没写成的不算
+    if (call.agentId === undefined && /^(Write|Edit|MultiEdit|NotebookEdit)$/.test(call.tool) && !(result as { deny?: unknown } | undefined)?.deny) {
+      const path = String(call.file_path ?? call.notebook_path ?? '')
+      if (path && !touched.includes(path)) touched.push(path)
+    }
+    return result
+  })
+
+  // 新一轮开始：上一条回复的收工卡收掉，侧栏那行"等你定"也收掉（cmux 自己会显示在跑）
+  on('turn.start', async ($, e, next) => {
+    if (!e.agentId) {
+      touched = []
+      await update($, wrap, () => null)
+      tellSidebar($, null)
+    }
+    return next(e)
+  })
+
+  on('session.end', async ($, e, next) => {
+    tellSidebar($, null)
     return next(e)
   })
 
@@ -938,7 +1145,12 @@ export const register: Register = on => {
       await finishAgent($, e.agentId, e.answer ?? '')
       return result
     }
-    if (e.isAborted || !e.answer?.trim() || !lastPrompt) return result
+    if (e.isAborted || !e.answer?.trim()) return result
+    // 收工卡和侧栏不调模型，每轮都做；后台任务跑完自己续上的那种轮次（没有用户提问）也要有
+    const card = await buildWrap($, e.answer, touched)
+    await update($, wrap, () => card)
+    tellSidebar($, sidebarOf(e.answer, card?.asks ?? []))
+    if (!lastPrompt) return result
     const { suggest, expert, playbook } = await read($, prefs)
     if (!suggest) return result
     // 只提醒能直接融进一句话的招式；整段用的那种要去面板里拿
@@ -1009,6 +1221,44 @@ export const register: Register = on => {
     const rd = await read($, ready)
     const canTab = await read($, tabOk)
     const open = await read($, isOpen)
+    const card = await read($, wrap)
+    // 收工卡：等你定的事（数字键直接选），文件一排；放不下的文件收成 +N
+    const room = Math.max(20, cols - 10)
+    const askLabels = card?.asks.map((ask, i) => `${i + 1} ${ask.replace(/[。.；;]+$/, '')}`) ?? []
+    // 一行放得下就排一行；放不下就一条一行，不把要你拍板的话截成半句
+    const asksInRow = fitCount(askLabels, room) === askLabels.length
+    const fileLabels = card?.files.map(f => clipW(f.label, 28)) ?? []
+    const shownFiles = fitCount(fileLabels, room - (card?.hasDiff ? 12 : 0) - 5)
+    const wrapRows = card ? (
+      <Box flexDirection="column">
+        {card.asks.length && asksInRow ? (
+          <Box gap={1}>
+            <Text color="yellow">等你定</Text>
+            {card.asks.map((ask, i) => (
+              <Button key={`ask-${i}`} label={askLabels[i]!} hotkey={String(i + 1)} onPress={() => answerAsk($, ask)} />
+            ))}
+          </Box>
+        ) : null}
+        {card.asks.length && !asksInRow
+          ? card.asks.map((ask, i) => (
+              <Box gap={1}>
+                <Text color="yellow">{i === 0 ? '等你定' : '      '}</Text>
+                <Button key={`ask-${i}`} label={clipW(askLabels[i]!, room - 4)} hotkey={String(i + 1)} onPress={() => answerAsk($, ask)} />
+              </Box>
+            ))
+          : null}
+        {card.files.length || card.hasDiff ? (
+          <Box gap={1}>
+            <Text dimColor>文件  </Text>
+            {card.files.slice(0, shownFiles).map((f, i) => (
+              <Button key={`file-${i}`} label={fileLabels[i]!} dimColor onPress={() => reveal($, f)} />
+            ))}
+            {card.files.length > shownFiles ? <Text dimColor>+{card.files.length - shownFiles}</Text> : null}
+            {card.hasDiff ? <Button key="diff" label="看改动" hotkey="d" onPress={() => showDiff($)} /> : null}
+          </Box>
+        ) : null}
+      </Box>
+    ) : null
 
     const status =
       state === 'enhancing' ? (
@@ -1027,6 +1277,7 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column">
         {agentRows}
+        {wrapRows}
         {status ? <Box>{status}</Box> : null}
         <Box gap={1}>
           {state === 'enhancing' ? (

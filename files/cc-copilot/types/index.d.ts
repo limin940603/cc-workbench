@@ -48,6 +48,22 @@ export type AgentTrack = {
   endedAt: number | null
 }
 
+/** 收工卡上的一个文件或文件夹 */
+export type WrapFile = {
+  path: string
+  /** 按钮上显示的名字；文件夹以 / 结尾 */
+  label: string
+  isDir: boolean
+}
+
+/** 收工卡：上一条回复里等用户定的事、产出的文件 */
+export type Wrap = {
+  asks: string[]
+  files: WrapFile[]
+  /** 能不能用图形窗口看这一轮的改动（在 cmux 里才行） */
+  hasDiff: boolean
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'cc-copilot': {
@@ -65,6 +81,8 @@ declare module 'claude-code' {
       ready: string | null
       /** "下一步"有没有真的显示成输入框里的灰字 */
       tabOk: boolean
+      /** 上一条回复的收工卡；没有可点的东西时是 null */
+      wrap: Wrap | null
       /** 设置行是否展开；默认收起，栏里只留「增强」 */
       isOpen: boolean
     }

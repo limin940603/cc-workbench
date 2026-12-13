@@ -115,7 +115,7 @@ test('状态栏：标题、账号、会话名默认都不显示，设了才显�
   assert.doesNotMatch(b, /Claude Code/);
 });
 
-test('状态栏：平时两行；分支、改动行数在；5 小时额度快用完才出现', () => {
+test('状态栏：平时两行；分支在；5 小时额度快用完才出现', () => {
   const statusline = path.join(__dirname, '..', 'files', 'statusline.js');
   const strip = (s) => s.replace(/\x1b\[[0-9;]*m/g, '');
   const clean = { ...process.env };
@@ -140,7 +140,8 @@ test('状态栏：平时两行；分支、改动行数在；5 小时额度快用
   assert.equal(calm.length, 2);
   assert.match(calm[0], /^Opus │ .+ · feat\/招式库 │ 上下文 .+42% │ 本周 .+34%$/);
   assert.doesNotMatch(calm[0], /5小时/);
-  assert.match(calm[1], /^1m 5s · \+12 -3 行 │ \d+ CLAUDE\.md · \d+ MCPs · \d+ 钩子$/);
+  // 只有一个 HEAD 文件的假仓库查不出提交状态：这一段不显示，别的照常
+  assert.match(calm[1], /^1m 5s │ \d+ CLAUDE\.md · \d+ MCPs · \d+ 钩子$/);
   assert.match(render(85)[0], /上下文 .+ │ 5小时 .+85% │ 本周/);
   assert.match(render(12, { ...clean, CC_STATUS_SHOW_5H: '1' })[0], /5小时 .+12%/);
   // 输入里临时没有额度字段时，用刚才看到的顶上，不让这一段忽隐忽现
@@ -257,5 +258,63 @@ test('状态栏：额度缓存认 ISO 重置时间、空对象不冲掉缓存；
   const tp = path.join(tmp, 't.jsonl');
   fs.writeFileSync(tp, JSON.stringify({ type: 'assistant', message: { model: 'claude-haiku-4-5-20251001', content: [] } }) + '\n');
   assert.doesNotMatch(run({ ...base, transcript_path: tp, model: { display_name: 'Claude Haiku 4.5' } })[0], /上轮实际/);
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('状态栏第 2 行：没推的提交、没提交的文件、还在跑的后台命令、失败过的工具；没失败的工具不占地方', () => {
+  const statusline = path.join(__dirname, '..', 'files', 'statusline.js');
+  const strip = (s) => s.replace(/\x1b\[[0-9;]*m/g, '');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ccwb-l2-'));
+  const env = { ...process.env, TMPDIR: tmp, TEMP: tmp, TMP: tmp, CC_STATUS_COLUMNS: '160', GIT_CONFIG_GLOBAL: path.join(tmp, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1' };
+  for (const k of ['CC_STATUS_TITLE', 'CC_STATUS_SHOW_ACCOUNT', 'CC_STATUS_SHOW_5H', 'CC_STATUS_SHOW_SESSION']) delete env[k];
+  const git = (cwd, ...args) => {
+    const r = spawnSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8', env });
+    assert.equal(r.status, 0, r.stderr);
+  };
+  // 一个真仓库：远端是旁边的裸仓库，推过一次之后本地再多两个提交、再改一个文件、再多一个新文件
+  const remote = path.join(tmp, 'remote.git'), repo = path.join(tmp, 'repo');
+  fs.mkdirSync(repo);
+  spawnSync('git', ['init', '-q', '--bare', remote], { env });
+  git(repo, 'init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(repo, 'a.txt'), '1\n2\n3\n');
+  git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'one');
+  git(repo, 'remote', 'add', 'origin', remote); git(repo, 'push', '-q', '-u', 'origin', 'main');
+  const tp = path.join(tmp, 't.jsonl');
+  const line = (o) => fs.appendFileSync(tp, JSON.stringify({ timestamp: new Date().toISOString(), ...o }) + '\n');
+  fs.writeFileSync(tp, '');
+  const run = (cols = 160) => strip(spawnSync(process.execPath, [statusline], { input: JSON.stringify({ model: { display_name: 'Opus' }, cwd: repo, workspace: { project_dir: repo }, transcript_path: tp, cost: { total_duration_ms: 65000 } }), encoding: 'utf8', env: { ...env, CC_STATUS_COLUMNS: String(cols) } }).stdout).split('\n');
+
+  // 全部推了、没有改动
+  assert.match(run()[1], /^1m 5s │ 工作区干净 │ \d+ CLAUDE\.md/);
+
+  for (const n of ['two', 'three']) { fs.appendFileSync(path.join(repo, 'a.txt'), n + '\n'); git(repo, 'commit', '-qam', n); }
+  fs.appendFileSync(path.join(repo, 'a.txt'), 'x\ny\n');
+  fs.writeFileSync(path.join(repo, 'new.txt'), 'n\n');
+  // 刚提交过，不用等缓存过期就是新的数
+  assert.match(run()[1], /^1m 5s │ 2 个提交没推 · 2 个文件没提交 \+2 -0 │ \d+ CLAUDE\.md/);
+  // 窗口窄：数字留着，增删行数和配置数先省
+  assert.equal(run(40)[1], '1m 5s │ 2 个提交没推 · 2 个文件没提交');
+
+  // 工具：成功的不显示，失败的显示次数
+  const use = (id, name, input) => line({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name, input }] } });
+  const result = (id, content, isError = false) => line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content, is_error: isError }] } });
+  use('r1', 'Read', { file_path: '/x' }); result('r1', 'ok');
+  use('b1', 'Bash', { command: 'false' }); result('b1', 'exit 1', true);
+  // 后台命令：启动后算在跑；工具返回里恰好有"通知"字样的不算结束
+  use('b2', 'Bash', { command: 'sleep 99', run_in_background: true }); result('b2', 'Command running in background with ID: bg111. Output is being written to: /tmp/x');
+  use('b3', 'Bash', { command: 'sleep 98', run_in_background: true }); result('b3', 'Command running in background with ID: bg222.');
+  use('r2', 'Read', { file_path: '/y' }); result('r2', '文件里写着 <task-notification> <task-id>bg111</task-id>');
+  let l2 = run()[1];
+  assert.match(l2, /│ ● 后台 2 个在跑 │ Bash ✗1 │/);
+  assert.doesNotMatch(l2, /Read/);
+  // 三种结束通知：排进队列的、直接当用户消息的；手动停掉的也算结束
+  line({ type: 'queue-operation', operation: 'enqueue', content: '<task-notification>\n<task-id>bg111</task-id>\n<status>completed</status>' });
+  assert.match(run()[1], /● 后台 1 个在跑/);
+  line({ type: 'user', message: { content: '<task-notification>\n<task-id>bg222</task-id>\n<status>failed</status>' } });
+  assert.doesNotMatch(run()[1], /后台/);
+  use('b4', 'Bash', { command: 'sleep 97', run_in_background: true }); result('b4', 'Command running in background with ID: bg333.');
+  assert.match(run()[1], /● 后台 1 个在跑/);
+  use('k1', 'TaskStop', { task_id: 'bg333' }); result('k1', 'stopped');
+  assert.doesNotMatch(run()[1], /后台/);
   fs.rmSync(tmp, { recursive: true, force: true });
 });

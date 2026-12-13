@@ -76,8 +76,10 @@ function fmtDur(ms) {
 }
 
 // ---------- 转录增量解析 ----------
+// 解析规则变了就加一：旧缓存整份作废，从头重新解析一次
+const STATE_VERSION = 2;
 function newState() {
-  return { offset: 0, tools: {}, pending: {}, agents: {}, lastCtx: 0, lastModel: '' };
+  return { v: STATE_VERSION, offset: 0, tools: {}, pending: {}, agents: {}, bg: {}, lastCtx: 0, lastModel: '' };
 }
 function parseTranscript(tp) {
   // 记录文件读不了（路径是个目录、读到一半被删）不该让整条状态栏消失：当成还没有记录
@@ -87,7 +89,7 @@ function readTranscript(tp) {
   if (typeof tp !== 'string' || !tp || !exists(tp) || !fs.statSync(tp).isFile()) return newState();
   const cacheFile = path.join(os.tmpdir(), 'cc-statusline-' + Buffer.from(tp).toString('base64url').slice(-40) + '.json');
   let st = readJSON(cacheFile);
-  if (!st || st.lastModel === undefined) st = newState(); // 旧版缓存缺新字段，整份重解析一次
+  if (!st || st.v !== STATE_VERSION) st = newState();
   const size = fs.statSync(tp).size;
   if (size < st.offset) st = newState(); // 文件被重写（如压缩），重新解析
   if (size > st.offset) {
@@ -111,6 +113,13 @@ function readTranscript(tp) {
 }
 function ingest(st, d) {
   const m = d.message;
+  // 后台命令跑完（或失败、被停）会带着任务号发一条通知回来：从"还在跑"里去掉。
+  // 通知有三种落法：排进队列（queue-operation）、作为附件（queued_command）、直接当一条用户消息。
+  // 只认这三处、且"通知"后面紧跟任务号的：工具返回的文件内容里也可能恰好出现这几个字
+  const notice = d.type === 'queue-operation' ? d.content : d.type === 'attachment' ? d.attachment?.prompt : d.type === 'user' ? m?.content : '';
+  if (typeof notice === 'string' && notice.includes('<task-notification>')) {
+    for (const hit of notice.matchAll(/<task-notification>\s*<task-id>([^<\s]+)<\/task-id>/g)) delete st.bg[hit[1]];
+  }
   if (!m) return;
   // 后台子代理完成时会以 task-notification 形式回到主会话
   if (d.type === 'user' && typeof m.content === 'string' && m.content.includes('task-notification')) {
@@ -135,6 +144,8 @@ function ingest(st, d) {
         st.agents[b.id] = { type: inp.subagent_type || 'general-purpose', model: inp.model || '', desc: inp.description || '', start: ts, done: false };
       } else {
         st.pending[b.id] = { name: b.name, desc: inp.description || inp.command || inp.file_path || inp.pattern || '', start: ts, bg: !!inp.run_in_background };
+        // 手动停掉的后台命令不会再有"跑完"的通知
+        if (/^(TaskStop|KillShell|KillBash)$/.test(b.name)) delete st.bg[inp.task_id || inp.shell_id || inp.bash_id || ''];
       }
     }
   } else if (d.type === 'user') {
@@ -145,6 +156,9 @@ function ingest(st, d) {
         const k = p.name.startsWith('mcp__') ? 'MCP' : p.name;
         const t = st.tools[k] || (st.tools[k] = { ok: 0, err: 0 });
         b.is_error ? t.err++ : t.ok++;
+        // 后台命令这时只是"已启动"：按返回里的任务号记下，等结束通知来了再去掉
+        const started = p.bg && !b.is_error && /with ID:\s*([A-Za-z0-9_-]+)/.exec(JSON.stringify(b.content || ''));
+        if (started) st.bg[started[1]] = { desc: p.desc, start: ts };
         delete st.pending[b.tool_use_id];
       }
       const a = st.agents[b.tool_use_id];
@@ -192,28 +206,68 @@ function rateLimits(rl) {
   return Object.keys(live).length ? live : null;
 }
 
-// ---------- 当前分支 ----------
-// 只读 .git/HEAD，不起 git 进程：状态栏每秒刷新好几次，起进程太贵
-function gitBranch(start) {
+// ---------- 仓库 ----------
+// 找到仓库根和真正的 .git 目录。在仓库的子目录里开的会话：往上找到有 .git 的那一层（最多 8 层）
+function gitDir(start) {
   try {
-    // 在仓库的子目录里开的会话：往上找到有 .git 的那一层（最多 8 层）
-    let dir = start;
-    for (let i = 0; i < 8 && !fs.existsSync(path.join(dir, '.git')); i++) {
-      const up = path.dirname(dir);
-      if (up === dir) return '';
-      dir = up;
+    let root = start;
+    for (let i = 0; i < 8 && !fs.existsSync(path.join(root, '.git')); i++) {
+      const up = path.dirname(root);
+      if (up === root) return null;
+      root = up;
     }
-    let git = path.join(dir, '.git');
+    let git = path.join(root, '.git');
     // 工作树和子模块里 .git 是一个写着真实位置的文件
     if (fs.statSync(git).isFile()) {
       const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(git, 'utf8'));
-      if (!m) return '';
-      git = path.resolve(dir, m[1].trim());
+      if (!m) return null;
+      git = path.resolve(root, m[1].trim());
     }
-    const head = fs.readFileSync(path.join(git, 'HEAD'), 'utf8').trim();
+    return { root, git };
+  } catch { return null; }
+}
+
+// 当前分支只读 .git/HEAD，不起 git 进程：状态栏每秒刷新好几次，起进程太贵
+function gitBranch(repo) {
+  try {
+    const head = fs.readFileSync(path.join(repo.git, 'HEAD'), 'utf8').trim();
     const ref = /^ref:\s*refs\/heads\/(.+)$/.exec(head);
     return ref ? ref[1] : head.slice(0, 7); // 游离状态显示短提交号
   } catch { return ''; }
+}
+
+// 有没有没收尾的：几个提交没推、几个文件没提交。这要起 git 进程，所以结果缓存 15 秒；
+// HEAD、暂存区、提交记录有变化（刚提交、刚暂存）就马上重算。查不出来（不是真仓库、仓库太大超时）缓存久一点，不反复去撞
+const GIT_TTL = 15, GIT_FAIL_TTL = 300, GIT_TIMEOUT_MS = 1500;
+function gitWork(repo) {
+  const mtime = (f) => { try { return Math.round(fs.statSync(path.join(repo.git, f)).mtimeMs); } catch { return 0; } };
+  const stamp = [mtime('HEAD'), mtime('index'), mtime(path.join('logs', 'HEAD'))].join('.');
+  const cacheFile = path.join(os.tmpdir(), 'cc-statusline-git-' + Buffer.from(repo.root).toString('base64url').slice(-40) + '.json');
+  const now = Date.now() / 1000;
+  const c = readJSON(cacheFile);
+  if (c && c.stamp === stamp && now - c.at < (c.ok ? GIT_TTL : GIT_FAIL_TTL)) return c.ok ? c : null;
+  // 用到的时候才加载：不在仓库里的会话根本不需要起进程
+  const { spawnSync } = require('child_process');
+  // GIT_OPTIONAL_LOCKS=0：只是看一眼，不去占仓库的锁，免得挡住正在跑的 git 命令
+  const git = (...args) => spawnSync('git', ['-C', repo.root, ...args], { encoding: 'utf8', timeout: GIT_TIMEOUT_MS, windowsHide: true, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } });
+  const out = { at: now, stamp, ok: false, ahead: 0, dirty: 0, added: 0, removed: 0 };
+  const st = git('status', '--porcelain=v2', '--branch');
+  if (st.status === 0 && typeof st.stdout === 'string') {
+    out.ok = true;
+    for (const line of st.stdout.split('\n')) {
+      const ab = /^# branch\.ab \+(\d+) -\d+/.exec(line);
+      if (ab) out.ahead = Number(ab[1]);
+      else if (line && !line.startsWith('#')) out.dirty++;
+    }
+    if (out.dirty) {
+      const diff = git('diff', 'HEAD', '--shortstat');
+      const text = diff.status === 0 ? String(diff.stdout) : '';
+      out.added = Number(/(\d+) insertion/.exec(text)?.[1] || 0);
+      out.removed = Number(/(\d+) deletion/.exec(text)?.[1] || 0);
+    }
+  }
+  try { fs.writeFileSync(cacheFile, JSON.stringify(out)); } catch {}
+  return out.ok ? out : null;
 }
 
 // ---------- 配置计数 ----------
@@ -310,7 +364,8 @@ process.stdin.on('end', () => {
   const rl = rateLimits(inp.rate_limits) || {}; // 仅订阅账号登录时有
   const fh = rl.five_hour || {};
   const showFh = Boolean(rl.five_hour) && (SHOW_5H || pctOf(fh.used_percentage) >= FIVE_HOUR_WARN);
-  const branch = gitBranch(projectDir);
+  const repo = gitDir(String(projectDir));
+  const branch = repo ? gitBranch(repo) : '';
   const project = path.basename(String(projectDir)) || String(projectDir);
 
   // 第 1 行：模型 │ 项目 · 分支 │ 上下文 │（5 小时，快用完才有）│ 本周
@@ -322,7 +377,7 @@ process.stdin.on('end', () => {
     return l1.join(sep);
   }, 4, budget));
 
-  // 第 2 行（整行灰）：标题 · 会话名 · 账号 │ 时长 · 本会话改动行数 │ 工具统计 │ 配置数
+  // 第 2 行：标题 · 会话名 · 账号 │ 时长 │ 没推的提交 · 没提交的文件 │ 后台命令 │ 失败的工具 │ 配置数
   const who = [];
   if (TITLE) who.push(paint('orange', TITLE));
   // 会话名是 Claude Code 自动起的，每个会话都有；默认不占地方
@@ -334,27 +389,39 @@ process.stdin.on('end', () => {
     const email = (oa.emailAddress || '').replace(/^(.{4}).*(@.*)$/, '$1***$2');
     if (email || plan) who.push(paint('dim', [email, plan].filter(Boolean).join(' ')));
   }
-  const work = [];
-  // 刚开的会话不显示"0s"
-  if (count(inp.cost?.total_duration_ms) >= 1000) work.push(fmtDur(count(inp.cost.total_duration_ms)));
-  const added = count(inp.cost?.total_lines_added), removed = count(inp.cost?.total_lines_removed);
-  if (added || removed) work.push(`+${added} -${removed} 行`);
+  // 第 2 行回答的是"有没有东西没收尾"：没推的提交、没提交的文件、还在跑的后台命令、失败过的工具
+  const dur = count(inp.cost?.total_duration_ms) >= 1000 ? fmtDur(count(inp.cost.total_duration_ms)) : ''; // 刚开的会话不显示"0s"
   const cfg = countConfig(cwd, projectDir);
-  // 工具统计按次数降序；有失败的工具不管排第几都留着，失败比次数要紧
-  const tools = Object.entries(st.tools).sort((a, b) => b[1].ok + b[1].err - a[1].ok - a[1].err);
-  const toolText = (max) => {
-    const top = tools.slice(0, max), rest = tools.slice(max).filter(([, t]) => t.err);
-    return [...top, ...rest].map(([n, t]) => paint('dim', `${n} ${t.ok}`) + (t.err ? paint('red', ` ✗${t.err}`) : '')).join(paint('dim', ' · '));
+  // 查仓库出任何岔子（没装 git、环境不让起进程）都只是少显示这一段
+  let work = null;
+  try { work = repo ? gitWork(repo) : null; } catch {}
+  // tight：窗口窄时只留数字，"工作区干净"和增删行数先省掉
+  const workText = (tight) => {
+    if (!work) return '';
+    const parts = [];
+    if (work.ahead) parts.push(`${work.ahead} 个提交没推`);
+    if (work.dirty) parts.push(`${work.dirty} 个文件没提交` + (!tight && (work.added || work.removed) ? paint('dim', ` +${work.added} -${work.removed}`) : ''));
+    else if (!tight) parts.push(paint('dim', '工作区干净'));
+    return parts.join(paint('dim', ' · '));
   };
-  // 窗口窄了按这个顺序省：配置数 → 标题和会话名 → 工具只留前 3 个
+  // 超过 3 小时还没等到结束通知的后台命令多半是会话重开时丢了的，不算
+  const bgCount = Object.values(st.bg || {}).filter((b) => Date.now() - b.start < 3 * 3600e3).length;
+  // 工具只在失败过的时候出现：调了多少次不帮人做决定，失败了才值得看一眼
+  const failed = Object.entries(st.tools).filter(([, t]) => t.err).sort((a, b) => b[1].err - a[1].err);
+  const failText = (max) => failed.slice(0, max).map(([n, t]) => paint('dim', n) + paint('red', ` ✗${t.err}`)).join(paint('dim', ' · '));
+  const cfgText = paint('dim', `${cfg.md} CLAUDE.md · ${cfg.mcp} MCPs · ${cfg.hooks} 钩子`);
+  // 窗口窄了按这个顺序省：配置数 → 标题和会话名 → "工作区干净"和增删行数、失败的工具只留前 2 个
   lines.push(fit((lv) => {
     const l2 = [];
     if (who.length && lv < 2) l2.push(who.join(paint('dim', ' · ')));
-    if (work.length) l2.push(paint('dim', work.join(' · ')));
-    if (tools.length) l2.push(toolText(lv < 3 ? 5 : 3));
-    if (lv < 1) l2.push(paint('dim', `${cfg.md} CLAUDE.md · ${cfg.mcp} MCPs · ${cfg.hooks} 钩子`));
+    if (dur) l2.push(paint('dim', dur));
+    const w = workText(lv >= 3);
+    if (w) l2.push(w);
+    if (bgCount) l2.push(`${paint('cyan', '●')} 后台 ${bgCount} 个在跑`);
+    if (failed.length) l2.push(failText(lv < 3 ? 4 : 2));
+    if (lv < 1) l2.push(cfgText);
     // 什么都没有（刚开的会话、窄窗口）时至少留配置数，不让这一行空着
-    return (l2.length ? l2 : [paint('dim', `${cfg.md} CLAUDE.md · ${cfg.mcp} MCPs · ${cfg.hooks} 钩子`)]).join(sep);
+    return (l2.length ? l2 : [cfgText]).join(sep);
   }, 3, budget));
 
   // 运行中的工具：长下载/安装在这里能看到已等多久
