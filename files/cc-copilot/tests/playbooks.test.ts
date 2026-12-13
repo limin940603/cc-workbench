@@ -1,5 +1,8 @@
 import { expect, mock, test } from 'claude-code/testing'
 
+// 测试环境有定时器，只是类型定义里没声明
+declare const setTimeout: (fn: (...args: any[]) => void, ms: number) => unknown
+
 const BAND = { component: 'AbovePrompt', props: { hasSurvey: false, isWorking: false, maxRows: 10, bodyColumns: 120 } } as const
 const PANE = {
   plugin: 'cc-copilot',
@@ -18,15 +21,22 @@ const OWN: Record<string, string> = {
   '双层解释.md': card('双层解释', '概念听不懂', '我想学习的是：【概念】。分小白版和专业版解释。'),
   // 整段用的长招式：正文超过 1500 字
   '人生设计.md': card('人生设计', '规划未来', `# Role：人生设计师\n${'很长的角色设定。'.repeat(200)}`),
+  // 正文不长，但写明了整段用
+  '天赋.md': '---\n名称: 天赋\n何时用: 想找到自己的优势\n用法: 整段\n出处: 某文 https://example.com/a:b\n---\n# Role：天赋挖掘机\n\n---\n每次只问一个问题。',
   // 缺"何时用"，不算招式，要在面板里报出来
   '随手记.md': '---\n名称: 随手记\n---\n没写何时用',
   '_说明.md': '这是说明文件，不是招式',
+  // 下划线开头 = 暂时停用，哪怕格式完整也不能读进来
+  '_停用.md': card('旧方案', '任何时候', '停用占位_不应进请求'),
+  // 名字里带空格
+  'AI 产品.md': card('AI 产品', '评估一个 AI 产品点子', '从用户、付费、交付三方面评估【点子】。'),
 }
 
 // 假的招式库：自带的在插件目录 playbooks/，自己攒的在主目录 .claude/cc-playbooks/
 function library(on: any, own: Record<string, string> = OWN) {
   const dirOf = (p: string) => (/cc-playbooks/.test(p) ? own : /playbooks/.test(p) ? BUILTIN : null)
   on('env.get', (_$: unknown, e: any) => ({ value: e.name === 'HOME' ? '/home/u' : undefined }))
+  on('fs.exists', (_$: unknown, e: any) => ({ value: dirOf(String(e.path)) !== null }))
   on('fs.list', (_$: unknown, e: any) => {
     const dir = dirOf(String(e.path))
     return dir ? { value: Object.keys(dir).map(name => ({ name, kind: 'file', size: 1, mtimeMs: 0, isLink: false })) } : { deny: 'ENOENT' }
@@ -37,6 +47,9 @@ function library(on: any, own: Record<string, string> = OWN) {
     return text === undefined ? { deny: 'ENOENT' } : { value: text }
   })
 }
+
+// 带招式库时提示词分成两块（招式库在前、可缓存），拼起来再断言
+const flat = (prompt: unknown) => (typeof prompt === 'string' ? prompt : (prompt as { text: string }[]).map(b => b.text).join(''))
 
 function composer(on: any, initial: string) {
   const box = { draft: initial, fills: [] as string[] }
@@ -56,21 +69,28 @@ test('增强自动挑招式：清单交给模型，第一行的招式标记不�
   const box = composer(on, '飞书推送昨晚又漏了一条大新闻，帮我修一下，上次修过一回了')
   on('session.messages', () => ({ value: [] }) as any)
   on('model.complete', (_$, e) => {
-    asked.push({ system: e.system, prompt: e.prompt })
+    asked.push({ system: e.system, prompt: flat(e.prompt) })
     return { value: { isAnswered: true, text: '招式：根因排查、第一性原理、不存在的招式\n\n排查飞书推送漏发：先说根本原因……', usage: { inputTokens: 1, outputTokens: 1 } } } as any
   })
   const ui = await $.ui.mount({ plugin: 'cc-copilot', surface: 'terminal', ...BAND } as any)
   await ui.redraw()
   await ui.press({ key: 'enhance' })
   const prompt = asked[0]?.prompt ?? ''
-  expect(asked[0]?.system).toContain('最多 2 条')
-  expect(asked[0]?.system).toContain('第一行写"招式：名称"')
+  expect(asked[0]?.system).toContain('默认只用一条')
+  expect(asked[0]?.system).toContain('第一行只写"招式：名称"')
+  // 用户的意图排在招式前面；自动挑的招式不能替用户加动作
+  expect(asked[0]?.system).toContain('意图不能变')
+  expect(asked[0]?.system).toContain('不因为招式而加进去')
   // 自己攒的排在自带的前面；整段用的长招式、格式不对的文件不进清单
-  expect(prompt).toContain('招式库：\n### 双层解释')
+  expect(prompt).toContain('招式库：\n### AI 产品')
   expect(prompt.indexOf('### 双层解释')).toBeLessThan(prompt.indexOf('### 根因排查'))
   expect(prompt).not.toContain('人生设计')
+  expect(prompt).not.toContain('天赋')
   expect(prompt).not.toContain('随手记')
+  expect(prompt).not.toContain('停用占位_不应进请求')
   expect(prompt.endsWith('草稿：\n飞书推送昨晚又漏了一条大新闻，帮我修一下，上次修过一回了')).toBe(true)
+  // 招式库排在会变的内容前面（这一块标了缓存；测试环境里两块会被拼成一段）
+  expect(prompt.startsWith('招式库：')).toBe(true)
   expect(box.fills).toEqual(['排查飞书推送漏发：先说根本原因……'])
   await ui.redraw()
   // 模型编出来的招式名不算
@@ -81,14 +101,15 @@ test('增强自动挑招式：清单交给模型，第一行的招式标记不�
 })
 
 test('模型判断不用招式、或没按格式回答时，照常增强', async ($, on) => {
-  const replies = ['招式：无\n\n把标题改成红色', '把标题改成红色']
+  // 标记行加粗、整段包进代码块、把"无"写成"不用"，都认得出来
+  const replies = ['招式：无\n\n把标题改成红色', '把标题改成红色', '**招式：无**\n\n把标题改成红色', '```\n招式：不用\n\n把标题改成红色\n```']
   mock.store(on)
   library(on)
   const box = composer(on, '标题改红')
   on('session.messages', () => ({ value: [] }) as any)
   on('model.complete', () => ({ value: { isAnswered: true, text: replies.shift(), usage: { inputTokens: 1, outputTokens: 1 } } }) as any)
   const ui = await $.ui.mount({ plugin: 'cc-copilot', surface: 'terminal', ...BAND } as any)
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < 4; i++) {
     box.draft = '标题改红'
     await ui.redraw()
     await ui.press({ key: 'enhance' })
@@ -106,7 +127,7 @@ test('设置里把招式关掉后，增强不带招式库', async ($, on) => {
   composer(on, '标题改红')
   on('session.messages', () => ({ value: [] }) as any)
   on('model.complete', (_$, e) => {
-    asked.push({ system: e.system, prompt: e.prompt })
+    asked.push({ system: e.system, prompt: flat(e.prompt) })
     return { value: { isAnswered: true, text: '把标题改成红色', usage: { inputTokens: 1, outputTokens: 1 } } } as any
   })
   const ui = await $.ui.mount({ plugin: 'cc-copilot', surface: 'terminal', ...BAND } as any)
@@ -122,7 +143,7 @@ test('设置里把招式关掉后，增强不带招式库', async ($, on) => {
 
 test('招式库读取出错时增强照常完成，并说明这次没用招式', async ($, on) => {
   mock.store(on)
-  // 不给 env.get 和 fs.list 垫实现：相当于引擎拒绝了这两个调用
+  // 不给 env.get、fs.exists、fs.list 垫实现：相当于引擎拒绝了这些调用
   const box = composer(on, '把这段话改得更清楚一点，面向第一次接触的读者来写')
   on('session.messages', () => ({ value: [] }) as any)
   on('fs.read', () => ({ deny: 'ENOENT' }) as any)
@@ -132,8 +153,12 @@ test('招式库读取出错时增强照常完成，并说明这次没用招式',
   await ui.press({ key: 'enhance' })
   expect(box.fills).toEqual(['改写这段话'])
   await ui.redraw()
-  expect(await ui.find({ type: 'Text', text: /招式库没读到（.*env\.get.*），这次没用招式/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /招式库有 2 处没读进来，打开招式库看原因/ })).toBeDefined()
   await ui.unmount()
+  // 面板里说得出是哪里读不了、为什么
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' } as any)
+  expect(await pane.find({ type: 'Text', text: /没读进来：.*自己攒的招式目录找不到.*自带的招式目录读不了/ })).toBeDefined()
+  await pane.unmount()
 })
 
 test('++招式名 点名用一招：名字不用打全；对不上任何招式就照常发送', async ($, on) => {
@@ -145,7 +170,7 @@ test('++招式名 点名用一招：名字不用打全；对不上任何招式�
   on('command.register', (_$, e) => ({ value: { command: (e as any).name } }) as any)
   on('session.start', (_$, e) => ({ cwd: (e as any).cwd }) as any)
   on('model.complete', (_$, e) => {
-    asked.push({ system: e.system, prompt: e.prompt })
+    asked.push({ system: e.system, prompt: flat(e.prompt) })
     return { value: { isAnswered: true, text: '招式：第一性原理\n\n从第一性原理出发处理推送漏发', usage: { inputTokens: 1, outputTokens: 1 } } } as any
   })
   on('prompt.submit', (_$, e) => ({ text: e.text }) as any)
@@ -161,10 +186,135 @@ test('++招式名 点名用一招：名字不用打全；对不上任何招式�
   expect(asked[0]?.prompt.endsWith('草稿：\n推送又漏了')).toBe(true)
   expect(box.fills).toEqual(['从第一性原理出发处理推送漏发'])
 
-  const plain = await $.prompt.submit({ text: '我想学 c++ 入门', origin: { kind: 'composer' } } as any)
-  expect((plain as any).drop).toBeUndefined()
-  expect((plain as any).text).toBe('我想学 c++ 入门')
+  // 正文里的 ++ 不是标记：结尾的 c++、i++ 原样发出去，一个字也不少
+  for (const text of ['我想学 c++ 入门', '帮我把这个脚本改成 c++', '为什么这段循环里要用 i++', '解释 c++ 设计', '评级从 A+ 升到 A++', '代码 ++审']) {
+    const plain = await $.prompt.submit({ text, origin: { kind: 'composer' } } as any)
+    expect((plain as any).drop).toBeUndefined()
+    expect((plain as any).text).toBe(text)
+  }
   expect(asked.length).toBe(1)
+
+  // 名字带空格的招式、名字后面顺手打了句号，都认
+  box.draft = ''
+  const spaced = await $.prompt.submit({ text: '做个帮人写周报的小工具 ++AI 产品。', origin: { kind: 'composer' } } as any)
+  expect((spaced as any).drop).toContain('招式「AI 产品」')
+  await new Promise(r => setTimeout(r, 0))
+  expect(asked[1]?.prompt.endsWith('草稿：\n做个帮人写周报的小工具')).toBe(true)
+})
+
+test('++招式名 对得上好几招时拦下来让用户挑；整段用的招式、没写草稿的点名，把正文放进输入框', async ($, on) => {
+  mock.store(on)
+  const clock = mock.clock(on)
+  library(on, { ...OWN, '代码审查清单.md': card('代码审查清单', '提交前自查', '逐项对照【清单】。') })
+  const box = composer(on, '')
+  let asked = 0
+  on('session.messages', () => ({ value: [] }) as any)
+  on('model.complete', () => {
+    asked += 1
+    return { value: { isAnswered: true, text: '招式：无\n\n改写', usage: { inputTokens: 1, outputTokens: 1 } } } as any
+  })
+  on('prompt.submit', (_$, e) => ({ text: e.text }) as any)
+
+  const vague = await $.prompt.submit({ text: '改完了 ++审查', origin: { kind: 'composer' } } as any)
+  expect((vague as any).drop).toContain('对得上好几招')
+  expect((vague as any).drop).toContain('对抗式审查')
+  expect((vague as any).drop).toContain('代码审查清单')
+
+  // 整段用的招式：不过模型，正文在前、草稿附在后面
+  const whole = await $.prompt.submit({ text: '我 35 岁想转行 ++人生设计', origin: { kind: 'composer' } } as any)
+  expect((whole as any).drop).toContain('放入招式「人生设计」')
+  await clock.advance(200)
+  expect(box.fills.at(-1)?.endsWith('我的情况：我 35 岁想转行')).toBe(true)
+
+  // 没写草稿只点名：把这一招的正文放进输入框
+  box.draft = ''
+  const bare = await $.prompt.submit({ text: '++根因排查', origin: { kind: 'composer' } } as any)
+  expect((bare as any).drop).toContain('放入招式「根因排查」')
+  await clock.advance(200)
+  expect(box.fills.at(-1)).toBe('先说根本原因：【现象】。只修根本原因，修完跑测试。')
+  expect(asked).toBe(0)
+})
+
+test('输入框里打 ++ 弹出招式清单：能按名字、别名、何时用筛选；c++ 这种正文不弹', async ($, on) => {
+  mock.store(on)
+  mock.clock(on)
+  library(on)
+  on('command.register', (_$, e) => ({ value: { command: (e as any).name } }) as any)
+  on('session.start', (_$, e) => ({ cwd: (e as any).cwd }) as any)
+  on('prompt.autocomplete', () => ({ suggestions: [] }) as any)
+  await $.session.start({ source: 'startup', cwd: '/tmp' } as any)
+  const ask = async (text: string) => {
+    const start = text.search(/\S+$/)
+    const r = await ($.prompt as any).autocomplete({ text, cursor: text.length, token: text.slice(start), start } as any)
+    return (r as any).suggestions as { text: string; label: string; description: string }[]
+  }
+  const all = await ask('推送又漏了 ++')
+  // 自己攒的排前面；整段用的也列出来，停用的和格式不对的不列
+  expect(all[0]?.label).toBe('++AI 产品')
+  expect(all[0]?.description).toBe('我攒的 · 评估一个 AI 产品点子')
+  expect(all.map(r => r.label)).toContain('++人生设计')
+  expect(all.map(r => r.label)).not.toContain('++旧方案')
+  expect(all.find(r => r.label === '++根因排查')?.description).toBe('修 bug、报错')
+  // 按别名搜；中文后面直接连着打 ++ 也行，选中后前面的字保留
+  expect((await ask('推送又漏了++bug')).map(r => r.text)).toEqual(['推送又漏了++根因排查'])
+  // 按"何时用"搜
+  expect((await ask('++上线')).map(r => r.label)).toEqual(['++对抗式审查'])
+  // 已经打全了就不再弹；正文里的 c++ 不弹
+  expect(await ask('推送又漏了 ++根因排查')).toEqual([])
+  expect(await ask('我想学 c++')).toEqual([])
+})
+
+test('增强还在跑时用户自己改了输入框：不覆盖他新打的字，增强稿留着等他点「用增强稿」', async ($, on) => {
+  mock.store(on)
+  library(on)
+  const box = composer(on, '改标题')
+  let answer: (v: unknown) => void = () => {}
+  on('session.messages', () => ({ value: [] }) as any)
+  on('model.complete', () => new Promise(r => (answer = r)) as any)
+  const ui = await $.ui.mount({ plugin: 'cc-copilot', surface: 'terminal', ...BAND } as any)
+  await ui.redraw()
+  const job = ui.press({ key: 'enhance' })
+  await new Promise(r => setTimeout(r, 0))
+  box.draft = '只看不改'
+  answer({ value: { isAnswered: true, text: '招式：无\n\n把标题改得更醒目', usage: { inputTokens: 1, outputTokens: 1 } } })
+  await job
+  expect(box.draft).toBe('只看不改')
+  expect(box.fills).toEqual([])
+  await ui.redraw()
+  expect(await ui.find({ type: 'Text', text: /增强稿已备好.*没有覆盖/ })).toBeDefined()
+  await ui.press({ key: 'ready' })
+  expect(box.draft).toBe('把标题改得更醒目')
+  // 换上之后还能撤回到他自己打的那一版
+  await ui.redraw()
+  await ui.press({ key: 'undo' })
+  expect(box.draft).toBe('只看不改')
+  await ui.unmount()
+})
+
+test('模型把正文写到了标记行上：整段保留，不吞正文；【待补充】没填就回车会先拦一次', async ($, on) => {
+  mock.store(on)
+  mock.clock(on)
+  library(on)
+  const box = composer(on, '')
+  const replies = ['招式：无。标题改红\n其余不动', '招式：根因排查\n\n排查【待补充：哪个页面】的按钮']
+  on('session.messages', () => ({ value: [] }) as any)
+  on('model.complete', () => ({ value: { isAnswered: true, text: replies.shift(), usage: { inputTokens: 1, outputTokens: 1 } } }) as any)
+  on('prompt.submit', (_$, e) => ({ text: e.text }) as any)
+
+  await $.prompt.submit({ text: '标题改红，其余不动 ++', origin: { kind: 'composer' } } as any)
+  await new Promise(r => setTimeout(r, 0))
+  expect(box.fills.at(-1)).toBe('招式：无。标题改红\n其余不动')
+
+  box.draft = ''
+  await $.prompt.submit({ text: '按钮点了没反应 ++', origin: { kind: 'composer' } } as any)
+  await new Promise(r => setTimeout(r, 0))
+  const gap = '排查【待补充：哪个页面】的按钮'
+  expect(box.fills.at(-1)).toBe(gap)
+  const first = await $.prompt.submit({ text: gap, origin: { kind: 'composer' } } as any)
+  expect((first as any).drop).toContain('【待补充】没填')
+  // 同样的内容再回车：照发
+  const second = await $.prompt.submit({ text: gap, origin: { kind: 'composer' } } as any)
+  expect((second as any).drop).toBeUndefined()
 })
 
 test('招式库面板：自己攒的在前，格式不对的文件点名提示；空输入框点一招是把正文放进去', async ($, on) => {
@@ -204,7 +354,7 @@ test('招式库面板：有草稿时点一招是按它改写；整段用的长�
   on('session.messages', () => ({ value: [] }) as any)
   on('ui.close', () => ({ value: undefined }) as any)
   on('model.complete', (_$, e) => {
-    asked.push({ system: e.system, prompt: e.prompt })
+    asked.push({ system: e.system, prompt: flat(e.prompt) })
     return { value: { isAnswered: true, text: '招式：根因排查\n\n排查登录页点击无反应', usage: { inputTokens: 1, outputTokens: 1 } } } as any
   })
   await $.session.start({ source: 'startup', cwd: '/tmp' } as any)
@@ -219,19 +369,29 @@ test('招式库面板：有草稿时点一招是按它改写；整段用的长�
   expect(asked.length).toBe(1)
   expect(box.fills[1]?.startsWith('# Role：人生设计师')).toBe(true)
   expect(box.fills[1]?.endsWith('我的情况：我 35 岁，想换行业')).toBe(true)
+
+  // 写了"用法: 整段"的短招式同样不过模型；正文里的 --- 和出处里的冒号不影响解析
+  box.draft = ''
+  await ui.press({ key: 'pick-天赋' })
+  expect(asked.length).toBe(1)
+  expect(box.fills[2]).toBe('# Role：天赋挖掘机\n\n---\n每次只问一个问题。')
   await ui.unmount()
 })
 
 test('下一步建议点了招式的名：末尾带上 ++招式名，采用后回车就按这招展开', async ($, on) => {
   const asked: { system?: string }[] = []
   const shown: string[] = []
+  const replies = ['用对抗式审查过一遍刚才的改动\n招式：对抗式审查', '招式：对抗式审查\n\n对导出功能做对抗式审查', '先不用对抗式审查，跑一遍测试']
+  composer(on, '')
   mock.store(on, { prefs: { style: 'structured', suggest: true } })
   library(on)
   on('command.register', (_$, e) => ({ value: { command: (e as any).name } }) as any)
   on('model.complete', (_$, e) => {
     asked.push({ system: e.system })
-    return { value: { isAnswered: true, text: '用对抗式审查过一遍刚才的改动', usage: { inputTokens: 1, outputTokens: 1 } } } as any
+    // 建议里点不点名，由模型在第二行明说；不从第一行的文字里猜
+    return { value: { isAnswered: true, text: replies.shift(), usage: { inputTokens: 1, outputTokens: 1 } } } as any
   })
+  on('session.messages', () => ({ value: [] }) as any)
   on('prompt.submit', (_$, e) => ({ text: e.text }) as any)
   on('prompt.suggest', (_$, e) => {
     shown.push((e as any).text)
@@ -247,4 +407,86 @@ test('下一步建议点了招式的名：末尾带上 ++招式名，采用后�
   // 整段用的长招式不拿来提醒
   expect(asked[0]?.system).not.toContain('人生设计')
   expect(shown).toEqual(['用对抗式审查过一遍刚才的改动 ++对抗式审查'])
+
+  // 原样采用这条建议再回车：先被拦下按这一招展开，不会直接发出去
+  const taken = await $.prompt.submit({ text: shown[0], origin: { kind: 'composer' } } as any)
+  expect((taken as any).drop).toContain('招式「对抗式审查」')
+  await new Promise(r => setTimeout(r, 0))
+
+  // 建议的文字里提到了招式名、但模型没在第二行点名（比如"先不用……"）：不挂 ++
+  await $.prompt.submit({ text: '好' } as any)
+  await $.turn.complete({ answer: '好的。', durationMs: 1, isAborted: false, turnId: 't2', reason: 'end_turn' } as any)
+  await new Promise(r => setTimeout(r, 0))
+  expect(shown.at(-1)).toBe('先不用对抗式审查，跑一遍测试')
+})
+
+test('结果钉在输入框下面；末尾加 -- 回车换回原稿，之后 -- 不再被拦', async ($, on) => {
+  const pins: (string | undefined)[] = []
+  mock.store(on)
+  const clock = mock.clock(on)
+  library(on)
+  const box = composer(on, '')
+  on('session.messages', () => ({ value: [] }) as any)
+  on('ui.status', (_$, e) => {
+    pins.push((e as any).text)
+    return { value: undefined } as any
+  })
+  on('model.complete', () => ({ value: { isAnswered: true, text: '招式：根因排查\n\n排查登录页点击无反应', usage: { inputTokens: 1, outputTokens: 1 } } }) as any)
+  on('prompt.submit', (_$, e) => ({ text: e.text }) as any)
+
+  await $.prompt.submit({ text: '登录页点了没反应 ++', origin: { kind: 'composer' } } as any)
+  await new Promise(r => setTimeout(r, 0))
+  expect(box.fills.at(-1)).toBe('排查登录页点击无反应')
+  expect(pins[0]).toContain('正在增强')
+  expect(pins.at(-1)).toContain('已增强 · 招式：根因排查')
+  expect(pins.at(-1)).toContain('回车发送')
+  expect(pins.at(-1)).toContain('ctrl+x u 换回原稿')
+
+  const undone = await $.prompt.submit({ text: '排查登录页点击无反应 --', origin: { kind: 'composer' } } as any)
+  expect((undone as any).drop).toContain('已换回')
+  // 等引擎把被拦的文字放回输入框之后才换成原稿
+  expect(box.fills.at(-1)).toBe('排查登录页点击无反应')
+  await clock.advance(200)
+  expect(box.fills.at(-1)).toBe('登录页点了没反应')
+  expect(pins.at(-1)).toBeUndefined()
+
+  // 没有待撤销的增强时，以 -- 结尾的话照常发送
+  const plain = await $.prompt.submit({ text: 'git log --', origin: { kind: 'composer' } } as any)
+  expect((plain as any).drop).toBeUndefined()
+})
+
+test('草稿末尾 ++? 回车：当场打开招式库，草稿先收起来让面板拿到键盘；选一招就按它改写这段草稿', async ($, on) => {
+  const asked: { prompt: string }[] = []
+  mock.store(on)
+  const clock = mock.clock(on)
+  library(on)
+  const box = composer(on, '')
+  const opened: string[] = []
+  on('ui.open', (_$, e) => {
+    opened.push((e as any).id)
+    return { value: { isPlaced: true } } as any
+  })
+  on('ui.close', () => ({ value: undefined }) as any)
+  on('session.messages', () => ({ value: [] }) as any)
+  on('model.complete', (_$, e) => {
+    asked.push({ prompt: flat(e.prompt) })
+    return { value: { isAnswered: true, text: '招式：根因排查\n\n排查登录页点击无反应', usage: { inputTokens: 1, outputTokens: 1 } } } as any
+  })
+  on('prompt.submit', (_$, e) => ({ text: e.text }) as any)
+
+  const r = await $.prompt.submit({ text: '登录页点了没反应 ++？', origin: { kind: 'composer' } } as any)
+  // 面板在这次回车的处理里就打开了，不等定时器
+  expect(opened).toEqual(['playbooks'])
+  expect((r as any).drop).toContain('招式库')
+  // 引擎把被拦的原文放回输入框。输入框有字时面板拿不到键盘：把草稿收起来、清空输入框，再要一次键盘
+  box.draft = '登录页点了没反应 ++？'
+  await clock.advance(200)
+  expect(box.fills).toEqual([''])
+  expect(opened).toEqual(['playbooks', 'playbooks'])
+  // 选一招：用的是收起来的那段草稿，不带标记
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' } as any)
+  await ui.press({ key: 'pick-根因排查' })
+  expect(asked[0]?.prompt.endsWith('草稿：\n登录页点了没反应')).toBe(true)
+  expect(box.fills.at(-1)).toBe('排查登录页点击无反应')
+  await ui.unmount()
 })

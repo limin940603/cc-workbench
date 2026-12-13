@@ -17,11 +17,17 @@ export type Playbook = {
   name: string
   /** 什么情况下用；自动匹配和"下一步"提醒都看它 */
   when: string
+  /** 面板里归到哪一组（写代码、想清楚、做内容…）；没写是空串 */
+  group: string
   /** ++招式名 时也认的别的叫法 */
   aliases: string[]
   body: string
   /** 用户自己攒的（否则是插件自带的） */
   isOwn: boolean
+  /** 整段用：不参与自动匹配，点名时原样放进输入框，不交给模型改写 */
+  isWhole: boolean
+  /** 只点名：不参与自动匹配和"下一步"提醒，点名时照常改写 */
+  isManual: boolean
 }
 
 /** 一个子代理的工作记录：派了什么、做到哪、回报了什么 */
@@ -55,6 +61,10 @@ declare module 'claude-code' {
       playbooks: Playbook[]
       /** 招式库目录里格式不对、没读进来的文件名 */
       skipped: string[]
+      /** 备好了但没写进输入框的增强稿（增强期间用户自己改了输入框） */
+      ready: string | null
+      /** "下一步"有没有真的显示成输入框里的灰字 */
+      tabOk: boolean
       /** 设置行是否展开；默认收起，栏里只留「增强」 */
       isOpen: boolean
     }

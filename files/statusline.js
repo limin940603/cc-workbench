@@ -19,6 +19,34 @@ const HOME = os.homedir();
 const C = { dim: '\x1b[38;5;245m', bold: '\x1b[1m', red: '\x1b[31m', green: '\x1b[32m', yellow: '\x1b[33m', cyan: '\x1b[36m', orange: '\x1b[38;5;208m', reset: '\x1b[0m' };
 const paint = (c, s) => (c ? C[c] + s + C.reset : s);
 const sep = paint('dim', ' │ ');
+// 去掉颜色码后的显示宽度（中日韩字符占两格），排版时用它算一行放不放得下
+const widthOf = (str) => {
+  let w = 0;
+  for (const ch of String(str).replace(/\x1b\[[0-9;]*m/g, '')) w += ch.codePointAt(0) > 0x2e7f ? 2 : 1;
+  return w;
+};
+// 终端有多宽。状态栏的输出走管道，自己问不到；Claude Code 也不传。助手栏插件画界面时知道宽度，
+// 会写到临时目录里（按会话分开），这里读它。读不到（没装助手栏、刚开会话）就按 80 列排：最省的排法，哪儿都放得下。
+// CC_STATUS_COLUMNS 可以手动指定
+function termCols(sessionId) {
+  const forced = parseInt(process.env.CC_STATUS_COLUMNS || '', 10);
+  if (forced > 0) return forced;
+  // 直接在终端里手动跑这个脚本时，能问到
+  if (process.stderr?.isTTY && process.stderr.columns) return process.stderr.columns;
+  const shared = /^[\w-]+$/.test(String(sessionId || '')) ? readJSON(path.join(os.tmpdir(), `cc-statusline-cols-${sessionId}.json`)) : null;
+  return shared && shared.cols > 0 ? shared.cols : 80;
+}
+// 从最完整的排法开始，放不下就降一档，直到放得下；都放不下用最省的那档
+function fit(render, levels, budget) {
+  let line = '';
+  for (let lv = 0; lv <= levels; lv++) {
+    line = render(lv);
+    if (widthOf(line) <= budget) break;
+  }
+  return line;
+}
+// 上游字段偶尔会给出奇怪的值，只认有限的非负数
+const count = (v) => (Number.isFinite(v) && v >= 0 ? Math.round(v) : 0);
 // 中日韩字符占两格；按显示宽度截断，避免一行被长会话名撑爆
 const clipW = (str, max) => {
   let w = 0, out = '';
@@ -51,7 +79,11 @@ function newState() {
   return { offset: 0, tools: {}, pending: {}, agents: {}, lastCtx: 0, lastModel: '' };
 }
 function parseTranscript(tp) {
-  if (!tp || !exists(tp)) return newState();
+  // 记录文件读不了（路径是个目录、读到一半被删）不该让整条状态栏消失：当成还没有记录
+  try { return readTranscript(tp); } catch { return newState(); }
+}
+function readTranscript(tp) {
+  if (typeof tp !== 'string' || !tp || !exists(tp) || !fs.statSync(tp).isFile()) return newState();
   const cacheFile = path.join(os.tmpdir(), 'cc-statusline-' + Buffer.from(tp).toString('base64url').slice(-40) + '.json');
   let st = readJSON(cacheFile);
   if (!st || st.lastModel === undefined) st = newState(); // 旧版缓存缺新字段，整份重解析一次
@@ -128,6 +160,30 @@ function ingest(st, d) {
   }
 }
 
+// ---------- 额度 ----------
+// 有的刷新里输入不带 rate_limits（刚开会话、提交被钩子拦下之后），这一段会忽隐忽现。
+// 额度是账号级的，各会话共用一份缓存，缺的时候用几分钟内看到的那份顶上；窗口已经重置的不再信
+const RL_CACHE = path.join(os.tmpdir(), 'cc-statusline-rate-limits.json');
+const RL_MAX_AGE = 600;
+function rateLimits(rl) {
+  const now = Date.now() / 1000;
+  if (rl) {
+    const prev = readJSON(RL_CACHE);
+    if (!prev || JSON.stringify(prev.rl) !== JSON.stringify(rl) || now - prev.at > RL_MAX_AGE / 2) {
+      try { fs.writeFileSync(RL_CACHE, JSON.stringify({ rl, at: now })); } catch {}
+    }
+    return rl;
+  }
+  const c = readJSON(RL_CACHE);
+  if (!c || !c.rl || now - c.at > RL_MAX_AGE) return null;
+  const live = {};
+  for (const k of ['five_hour', 'seven_day']) {
+    const w = c.rl[k];
+    if (w && (!w.resets_at || w.resets_at > now)) live[k] = w;
+  }
+  return Object.keys(live).length ? live : null;
+}
+
 // ---------- 当前分支 ----------
 // 只读 .git/HEAD，不起 git 进程：状态栏每秒刷新好几次，起进程太贵
 function gitBranch(dir) {
@@ -146,6 +202,14 @@ function gitBranch(dir) {
 }
 
 // ---------- 配置计数 ----------
+// 配置文件是手写的，形状不一定对：不是数组的跳过，不让一处写错拖垮整条状态栏
+function countHooks(table) {
+  let n = 0;
+  for (const arr of Object.values(table && typeof table === 'object' ? table : {})) {
+    for (const h of Array.isArray(arr) ? arr : []) n += Array.isArray(h?.hooks) ? h.hooks.length : 0;
+  }
+  return n;
+}
 function countConfig(cwd, projectDir) {
   let md = 0, mcp = 0, hooks = 0;
   const dirs = [...new Set([projectDir, cwd].filter(Boolean))];
@@ -163,16 +227,17 @@ function countConfig(cwd, projectDir) {
   for (const f of [...new Set(settingsFiles.map((f) => path.resolve(f)))]) {
     const s = readJSON(f); if (!s) continue;
     Object.assign(enabled, s.enabledPlugins || {});
-    for (const arr of Object.values(s.hooks || {})) for (const h of arr || []) hooks += (h.hooks || []).length;
+    hooks += countHooks(s.hooks);
   }
   const inst = (readJSON(path.join(HOME, '.claude', 'plugins', 'installed_plugins.json')) || {}).plugins || {};
   for (const [name, on] of Object.entries(enabled)) {
     if (!on || !inst[name]) continue;
-    const dir = inst[name][0].installPath;
+    const entry = Array.isArray(inst[name]) ? inst[name][0] : inst[name];
+    const dir = entry && typeof entry.installPath === 'string' ? entry.installPath : '';
+    if (!dir) continue;
     const pm = readJSON(path.join(dir, '.mcp.json'));
     if (pm) mcp += Object.keys(pm.mcpServers || pm).length;
-    const ph = readJSON(path.join(dir, 'hooks', 'hooks.json'));
-    if (ph) for (const arr of Object.values(ph.hooks || {})) for (const h of arr || []) hooks += (h.hooks || []).length;
+    hooks += countHooks((readJSON(path.join(dir, 'hooks', 'hooks.json')) || {}).hooks);
   }
   return { md, mcp, hooks };
 }
@@ -183,8 +248,10 @@ process.stdin.on('data', (c) => (raw += c));
 process.stdin.on('end', () => {
   let inp = {};
   try { inp = JSON.parse(raw); } catch {}
-  const cwd = inp.cwd || inp.workspace?.current_dir || process.cwd();
-  const projectDir = inp.workspace?.project_dir || cwd;
+  if (!inp || typeof inp !== 'object') inp = {};
+  const str = (v) => (typeof v === 'string' && v ? v : '');
+  const cwd = str(inp.cwd) || str(inp.workspace?.current_dir) || process.cwd();
+  const projectDir = str(inp.workspace?.project_dir) || cwd;
   const st = parseTranscript(inp.transcript_path);
   const lines = [];
 
@@ -192,42 +259,54 @@ process.stdin.on('end', () => {
   const effort = typeof inp.effort === 'string' ? inp.effort : inp.effort?.level;
   const shown = inp.model?.display_name || inp.model?.id || 'Claude';
   // 输入里的 model/effort 只是会话默认；上一轮实际由别的模型回答时，实际模型放前面，默认值退为注释，免得被当成实际用的模型
-  const actual = st.lastModel && st.lastModel !== String(inp.model?.id || '').replace(/\[1m\]$/i, '') ? st.lastModel : '';
+  // 同一个模型在两处的写法不一样（记录里带日期后缀，输入里可能只有显示名），抹平了再比
+  const same = (a, b) => {
+    const norm = (v) => String(v || '').replace(/\[1m\]$/i, '').replace(/-\d{8}$/, '').replace(/\s*\(1M\)$/i, '').trim().toLowerCase();
+    return norm(a) === norm(b) || norm(modelName(a)) === norm(b);
+  };
+  const actual = st.lastModel && !same(st.lastModel, inp.model?.id) && !same(st.lastModel, shown) ? st.lastModel : '';
   const head = actual
     ? paint('bold', modelName(actual)) + paint('dim', ` 上轮实际 · 默认 ${shown}${effort ? ' · ' + effort : ''}`)
     : paint('bold', shown) + (effort ? paint('dim', ' · ' + effort) : '');
 
-  // 5 格进度条：一行里放得下模型、项目和两段余量
+  // Claude Code 在状态栏左右各留了边，再留一点余量
+  const budget = Math.max(40, termCols(inp.session_id) - 6);
   const BAR = 5;
-  const bar = (p) => {
-    p = Math.max(0, Math.min(100, Math.round(p || 0)));
+  const pctOf = (p) => (typeof p !== 'boolean' && p !== null && p !== '' && Number.isFinite(Number(p)) ? Math.max(0, Math.min(100, Math.round(Number(p)))) : 0);
+  // withBar=false 时只给数字：窄窗口里先保住数字
+  const meter = (p, withBar) => {
+    p = pctOf(p);
     // 用量正常时不上色，颜色留给需要注意的时候；有用量但不足一格时也亮一格，避免"用了却全空"
     const n = p > 0 ? Math.max(1, Math.round((p / 100) * BAR)) : 0, c = p >= 80 ? 'red' : p >= 60 ? 'yellow' : null;
-    return `${paint(c, '█'.repeat(n))}${paint('dim', '░'.repeat(BAR - n))} ${paint(c, p + '%')}`;
+    return (withBar ? `${paint(c, '█'.repeat(n))}${paint('dim', '░'.repeat(BAR - n))} ` : '') + paint(c, p + '%');
   };
+  // 重置时间一般是秒；也认毫秒和 ISO 字符串，认不出就不显示
   const reset = (ts, withDay) => {
-    if (!ts) return '';
-    const d = new Date(ts * 1000), hm = d.toTimeString().slice(0, 5);
+    const n = Number(ts);
+    const ms = typeof ts === 'string' && !Number.isFinite(n) ? Date.parse(ts) : n > 1e11 ? n : n * 1000;
+    if (!Number.isFinite(ms) || ms <= 0) return '';
+    const d = new Date(ms), hm = d.toTimeString().slice(0, 5);
     return paint('dim', ` ${withDay ? `${d.getMonth() + 1}/${d.getDate()} ` : ''}${hm}重置`);
   };
   const cw = inp.context_window || {};
   const size = cw.context_window_size || (/1m|1M/.test(inp.model?.id || inp.model?.display_name || '') ? 1e6 : 2e5);
   const ctxPct = cw.used_percentage ?? (st.lastCtx ? (st.lastCtx / size) * 100 : 0);
-
-  // 第 1 行：模型 │ 项目 · 分支 │ 上下文 │ 周额度（5 小时额度只在快用完时插进来）
-  // 越靠右越不要紧：窗口窄被截断时，先丢的是重置时间
+  const rl = rateLimits(inp.rate_limits) || {}; // 仅订阅账号登录时有
+  const fh = rl.five_hour || {};
+  const showFh = Boolean(rl.five_hour) && (SHOW_5H || pctOf(fh.used_percentage) >= FIVE_HOUR_WARN);
   const branch = gitBranch(projectDir);
-  const l1 = [head, (path.basename(projectDir) || projectDir) + (branch ? paint('dim', ' · ' + clipW(branch, 24)) : ''), `${paint('dim', '上下文')} ${bar(ctxPct)}`];
-  const rl = inp.rate_limits; // 仅订阅账号登录时有
-  if (rl) {
-    const fh = rl.five_hour || {};
-    if (SHOW_5H || (fh.used_percentage || 0) >= FIVE_HOUR_WARN) l1.push(`${paint('dim', '5小时')} ${bar(fh.used_percentage)}${reset(fh.resets_at, false)}`);
-    if (rl.seven_day) l1.push(`${paint('dim', '本周')} ${bar(rl.seven_day.used_percentage)}${reset(rl.seven_day.resets_at, true)}`);
-  }
-  lines.push(l1.join(sep));
+  const project = path.basename(String(projectDir)) || String(projectDir);
 
-  // 第 2 行（整行灰）：标题 · 会话名 · 账号 │ 时长 · 本会话改动行数 │ 配置数 │ 工具统计
-  const l2 = [];
+  // 第 1 行：模型 │ 项目 · 分支 │ 上下文 │（5 小时，快用完才有）│ 本周
+  // 窗口窄了按这个顺序省：重置时间 → 进度条 → 分支 → 项目名截短。模型、上下文和额度的数字始终保住
+  lines.push(fit((lv) => {
+    const l1 = [head, clipW(project, lv >= 4 ? 12 : 28) + (branch && lv < 3 ? paint('dim', ' · ' + clipW(branch, 22)) : ''), `${paint('dim', '上下文')} ${meter(ctxPct, lv < 2)}`];
+    if (showFh) l1.push(`${paint('dim', '5小时')} ${meter(fh.used_percentage, lv < 2)}${lv < 1 ? reset(fh.resets_at, false) : ''}`);
+    if (rl.seven_day) l1.push(`${paint('dim', '本周')} ${meter(rl.seven_day.used_percentage, lv < 2)}${lv < 1 ? reset(rl.seven_day.resets_at, true) : ''}`);
+    return l1.join(sep);
+  }, 4, budget));
+
+  // 第 2 行（整行灰）：标题 · 会话名 · 账号 │ 时长 · 本会话改动行数 │ 工具统计 │ 配置数
   const who = [];
   if (TITLE) who.push(paint('orange', TITLE));
   if (inp.session_name) who.push(paint('dim', clipW(inp.session_name, 28)));
@@ -238,20 +317,28 @@ process.stdin.on('end', () => {
     const email = (oa.emailAddress || '').replace(/^(.{4}).*(@.*)$/, '$1***$2');
     if (email || plan) who.push(paint('dim', [email, plan].filter(Boolean).join(' ')));
   }
-  if (who.length) l2.push(who.join(paint('dim', ' · ')));
   const work = [];
-  if (inp.cost?.total_duration_ms) work.push(fmtDur(inp.cost.total_duration_ms));
-  const added = inp.cost?.total_lines_added || 0, removed = inp.cost?.total_lines_removed || 0;
+  // 刚开的会话不显示"0s"
+  if (count(inp.cost?.total_duration_ms) >= 1000) work.push(fmtDur(count(inp.cost.total_duration_ms)));
+  const added = count(inp.cost?.total_lines_added), removed = count(inp.cost?.total_lines_removed);
   if (added || removed) work.push(`+${added} -${removed} 行`);
-  if (work.length) l2.push(paint('dim', work.join(' · ')));
   const cfg = countConfig(cwd, projectDir);
-  l2.push(paint('dim', `${cfg.md} CLAUDE.md · ${cfg.mcp} MCPs · ${cfg.hooks} 钩子`));
-  // 工具统计（按次数降序，最多 5 个）
-  const tools = Object.entries(st.tools).sort((a, b) => b[1].ok + b[1].err - a[1].ok - a[1].err).slice(0, 5);
-  if (tools.length) {
-    l2.push(tools.map(([n, t]) => paint('dim', `${n} ${t.ok}`) + (t.err ? paint('red', ` ✗${t.err}`) : '')).join(paint('dim', ' · ')));
-  }
-  lines.push(l2.join(sep));
+  // 工具统计按次数降序；有失败的工具不管排第几都留着，失败比次数要紧
+  const tools = Object.entries(st.tools).sort((a, b) => b[1].ok + b[1].err - a[1].ok - a[1].err);
+  const toolText = (max) => {
+    const top = tools.slice(0, max), rest = tools.slice(max).filter(([, t]) => t.err);
+    return [...top, ...rest].map(([n, t]) => paint('dim', `${n} ${t.ok}`) + (t.err ? paint('red', ` ✗${t.err}`) : '')).join(paint('dim', ' · '));
+  };
+  // 窗口窄了按这个顺序省：配置数 → 标题和会话名 → 工具只留前 3 个
+  lines.push(fit((lv) => {
+    const l2 = [];
+    if (who.length && lv < 2) l2.push(who.join(paint('dim', ' · ')));
+    if (work.length) l2.push(paint('dim', work.join(' · ')));
+    if (tools.length) l2.push(toolText(lv < 3 ? 5 : 3));
+    if (lv < 1) l2.push(paint('dim', `${cfg.md} CLAUDE.md · ${cfg.mcp} MCPs · ${cfg.hooks} 钩子`));
+    // 什么都没有（刚开的会话、窄窗口）时至少留配置数，不让这一行空着
+    return (l2.length ? l2 : [paint('dim', `${cfg.md} CLAUDE.md · ${cfg.mcp} MCPs · ${cfg.hooks} 钩子`)]).join(sep);
+  }, 3, budget));
 
   // 运行中的工具：长下载/安装在这里能看到已等多久
   const now = Date.now();
@@ -263,7 +350,8 @@ process.stdin.on('end', () => {
   }
 
   // 子代理
-  const agents = Object.values(st.agents).filter((a) => !a.done).slice(-4);
+  // 超过 3 小时还没结束的多半是没等到结束通知的僵尸项，不显示
+  const agents = Object.values(st.agents).filter((a) => !a.done && now - a.start < 3 * 3600e3).slice(-4);
   for (const a of agents) {
     lines.push(`${paint('cyan', '●')} ${a.type}${a.model ? paint('dim', ` ${a.model}`) : ''} ${paint('dim', a.desc)} ${paint('dim', fmtDur(now - a.start))}`);
   }

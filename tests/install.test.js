@@ -105,6 +105,7 @@ test('状态栏：标题设了才显示、账号默认不显示、长会话名�
   const strip = (s) => s.replace(/\x1b\[[0-9;]*m/g, '');
   const clean = { ...process.env };
   for (const k of ['CC_STATUS_TITLE', 'CC_STATUS_SHOW_ACCOUNT', 'CC_STATUS_SHOW_5H']) delete clean[k];
+  clean.CC_STATUS_COLUMNS = '160';
   const a = strip(spawnSync(process.execPath, [statusline], { input, encoding: 'utf8', env: { ...clean, CC_STATUS_TITLE: '我的台子' } }).stdout);
   assert.match(a, /我的台子/);
   assert.match(a, /…/);
@@ -119,6 +120,10 @@ test('状态栏：平时两行；分支、改动行数在；5 小时额度快用
   const clean = { ...process.env };
   for (const k of ['CC_STATUS_TITLE', 'CC_STATUS_SHOW_ACCOUNT', 'CC_STATUS_SHOW_5H']) delete clean[k];
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ccwb-sl2-'));
+  // 状态栏把额度缓存写在临时目录里，测试用自己的，免得假数据显示到真会话上
+  for (const k of ['TMPDIR', 'TEMP', 'TMP']) clean[k] = dir;
+  // 宽度写死：不然会跟着跑测试的那个终端窗口变
+  clean.CC_STATUS_COLUMNS = '160';
   fs.mkdirSync(path.join(dir, '.git'));
   fs.writeFileSync(path.join(dir, '.git', 'HEAD'), 'ref: refs/heads/feat/招式库\n');
   const render = (fiveHour, env = clean) => {
@@ -137,12 +142,68 @@ test('状态栏：平时两行；分支、改动行数在；5 小时额度快用
   assert.match(calm[1], /^1m 5s · \+12 -3 行 │ \d+ CLAUDE\.md · \d+ MCPs · \d+ 钩子$/);
   assert.match(render(85)[0], /上下文 .+ │ 5小时 .+85% │ 本周/);
   assert.match(render(12, { ...clean, CC_STATUS_SHOW_5H: '1' })[0], /5小时 .+12%/);
+  // 输入里临时没有额度字段时，用刚才看到的顶上，不让这一段忽隐忽现
+  const noLimits = JSON.stringify({ model: { display_name: 'Opus' }, cwd: dir, workspace: { project_dir: dir } });
+  assert.match(strip(spawnSync(process.execPath, [statusline], { input: noLimits, encoding: 'utf8', env: clean }).stdout), /本周 .+34%/);
   // 游离状态显示短提交号；不是仓库就不显示分支
   fs.writeFileSync(path.join(dir, '.git', 'HEAD'), '0123456789abcdef0123456789abcdef01234567\n');
   assert.match(render(12)[0], / · 0123456 │/);
   fs.rmSync(path.join(dir, '.git'), { recursive: true });
   assert.match(render(12)[0], new RegExp(`^Opus │ ${path.basename(dir)} │ 上下文`));
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('状态栏：窗口窄了自动省略，模型、上下文和额度的数字始终在；怪输入不崩、不显示乱码', () => {
+  const statusline = path.join(__dirname, '..', 'files', 'statusline.js');
+  const strip = (s) => s.replace(/\x1b\[[0-9;]*m/g, '');
+  // 中日韩字符占两格
+  const width = (s) => [...s].reduce((w, ch) => w + (ch.codePointAt(0) > 0x2e7f ? 2 : 1), 0);
+  const clean = { ...process.env };
+  for (const k of ['CC_STATUS_TITLE', 'CC_STATUS_SHOW_ACCOUNT', 'CC_STATUS_SHOW_5H']) delete clean[k];
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ccwb-sl3-'));
+  for (const k of ['TMPDIR', 'TEMP', 'TMP']) clean[k] = tmp;
+  const dir = path.join(tmp, '2026-某职业院校智能体实训平台二期交付工作树');
+  fs.mkdirSync(path.join(dir, '.git'), { recursive: true });
+  fs.writeFileSync(path.join(dir, '.git', 'HEAD'), 'ref: refs/heads/feat/super-long-worktree-branch-name\n');
+  const run = (input, cols) => {
+    const r = spawnSync(process.execPath, [statusline], { input: typeof input === 'string' ? input : JSON.stringify(input), encoding: 'utf8', env: { ...clean, CC_STATUS_COLUMNS: String(cols) } });
+    assert.equal(r.status, 0, r.stderr);
+    return strip(r.stdout).split('\n');
+  };
+  const busy = {
+    model: { display_name: 'Fable 5.2' }, effort: { level: 'high' }, session_name: '一个很长很长的会话名字用来占地方',
+    cwd: dir, workspace: { project_dir: dir },
+    cost: { total_duration_ms: 1930000, total_lines_added: 120, total_lines_removed: 30 },
+    context_window: { used_percentage: 68 },
+    rate_limits: { five_hour: { used_percentage: 85, resets_at: 1797180000 }, seven_day: { used_percentage: 45, resets_at: 1797476400 } },
+  };
+  // 长项目名、长分支名、5 小时告警同时出现，是最挤的情况
+  for (const cols of [80, 100, 140]) {
+    const [l1, l2] = run(busy, cols);
+    assert.match(l1, /^Fable 5\.2 · high │ .+ │ 上下文 .*68% │ 5小时 .*85%.* │ 本周 .*45%/, `${cols} 列：${l1}`);
+    assert.ok(width(l1) <= cols - 6, `${cols} 列第 1 行宽 ${width(l1)}：${l1}`);
+    assert.ok(width(l2) <= cols - 6, `${cols} 列第 2 行宽 ${width(l2)}：${l2}`);
+  }
+  // 够宽时什么都不省：进度条、重置时间、分支都在
+  assert.match(run({ ...busy, cwd: tmp, workspace: { project_dir: tmp } }, 200)[0], /上下文 [█░]+ 68% │ 5小时 [█░]+ 85% \d\d:\d\d重置 │ 本周 [█░]+ 45% \d+\/\d+ \d\d:\d\d重置$/);
+
+  // 怪输入：整份是 null、字段类型不对、记录路径是个目录、重置时间是 ISO 字符串
+  assert.match(run('null', 120)[0], /^Claude │ /);
+  const odd = run({
+    cwd: dir, workspace: { project_dir: 5 }, transcript_path: tmp,
+    cost: { total_duration_ms: -5000, total_lines_added: {}, total_lines_removed: -1 },
+    context_window: { used_percentage: 'foo' },
+    rate_limits: { seven_day: { used_percentage: '50', resets_at: '2026-12-17T03:00:00Z' } },
+  }, 200).join('\n');
+  assert.doesNotMatch(odd, /NaN|Inval|object Object|undefined|-1/);
+  assert.match(odd, /上下文 [█░]+ 0% │ 本周 [█░]+ 50% \d+\/\d+ \d\d:\d\d重置/);
+
+  // 上一轮用的就是默认模型（记录里带日期后缀）时，不显示"上轮实际"
+  const tp = path.join(tmp, 't.jsonl');
+  fs.writeFileSync(tp, JSON.stringify({ type: 'assistant', message: { model: 'claude-haiku-4-5-20251001', content: [], usage: { input_tokens: 10 } } }) + '\n');
+  assert.doesNotMatch(run({ cwd: tmp, transcript_path: tp, model: { id: 'claude-haiku-4-5', display_name: 'Haiku 4.5' } }, 120)[0], /上轮实际/);
+  assert.match(run({ cwd: tmp, transcript_path: tp, model: { id: 'claude-opus-5-5', display_name: 'Opus 5.5' } }, 120)[0], /上轮实际 · 默认 Opus 5\.5/);
+  fs.rmSync(tmp, { recursive: true, force: true });
 });
 
 test('状态栏：实际回答的模型和会话默认不同时，显示实际模型（以转录为准）', () => {
@@ -154,7 +215,7 @@ test('状态栏：实际回答的模型和会话默认不同时，显示实际�
     const tp = path.join(dir, `t${Math.random().toString(36).slice(2)}.jsonl`);
     fs.writeFileSync(tp, lines.join('\n') + '\n');
     const input = JSON.stringify({ model: { id: 'claude-fable-5-1', display_name: 'Fable 5.1' }, effort: 'high', transcript_path: tp, cwd: dir });
-    return strip(spawnSync(process.execPath, [statusline], { input, encoding: 'utf8' }).stdout).split('\n')[0];
+    return strip(spawnSync(process.execPath, [statusline], { input, encoding: 'utf8', env: { ...process.env, CC_STATUS_COLUMNS: '160' } }).stdout).split('\n')[0];
   };
   // 主会话上一轮实际由 Opus 回答；子代理的回复和本地报错不算"实际模型"
   const a = render([reply('claude-opus-5-5'), reply('claude-haiku-4-5-20251001', { isSidechain: true }), reply('<synthetic>')]);

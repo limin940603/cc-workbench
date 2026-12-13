@@ -65,7 +65,8 @@ test('主对话自己的工具调用不算子代理', async ($, on) => {
 test('专家开关：开着时增强按领域行家标准写，关掉后不带', async ($, on) => {
   const systems: string[] = []
   mock.store(on)
-  on('prompt.read', () => ({ value: { text: '做个招生短视频脚本', cursor: 0 } }))
+  // 草稿要长过"短草稿"的线：一两句话的精简改写里放不下角色句，不带专家规则
+  on('prompt.read', () => ({ value: { text: '给职业学校做一条招生短视频脚本，面向初三家长，时长一分钟左右', cursor: 0 } }))
   on('session.messages', () => ({ value: [] }) as any)
   on('model.complete', (_$, e) => {
     systems.push(e.system ?? '')

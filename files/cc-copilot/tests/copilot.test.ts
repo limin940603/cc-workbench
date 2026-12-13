@@ -1,5 +1,8 @@
 import { expect, mock, test } from 'claude-code/testing'
 
+// 测试环境有定时器，只是类型定义里没声明
+declare const setTimeout: (fn: (...args: any[]) => void, ms: number) => unknown
+
 const BAND = { component: 'AbovePrompt', props: { hasSurvey: false, isWorking: false, maxRows: 10, bodyColumns: 120 } } as const
 const HISTORY = [
   { role: 'user', text: '帮某职业学校做招生海报', toolUses: [] },
@@ -10,6 +13,7 @@ const HISTORY = [
 const noLibrary = (on: any) => {
   on('env.get', () => ({ value: undefined }))
   on('fs.list', () => ({ deny: 'ENOENT' }))
+  on('fs.exists', () => ({ value: false }))
 }
 
 test('增强：带上最近对话和所选风格，草稿被改写、可撤销', async ($, on) => {
