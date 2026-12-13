@@ -70,16 +70,16 @@ const GROUP_ORDER = ['写代码', '想清楚', '做内容', '把关']
 const PICK_KEYS = '123456789abcdefghijklmnopqrstuvwxyz'
 
 // 草稿末尾 ++ 回车 = 增强。++ 前面不能紧挨着英文字母或数字：c++、i++ 是正文，不是标记
-const ENHANCE_MARK = /(?<![A-Za-z0-9+])\s*\+\+\s*$/
+const ENHANCE_MARK = /(?<![A-Za-z0-9_+])\s*\+\+\s*$/
 // 增强完不满意：末尾加 -- 回车换回原稿（只在刚增强完、还没发送时有效）
 const UNDO_MARK = /\s*--\s*$/
 const UNDO_DELAY_MS = 120
 // 草稿末尾 ++? ：不知道该用哪一招，打开招式库自己挑
-const BROWSE_MARK = /(?<![A-Za-z0-9+])\s*\+\+\s*[?？]\s*$/
+const BROWSE_MARK = /(?<![A-Za-z0-9_+])\s*\+\+\s*[?？]\s*$/
 // 改写每多出这么多字就往输入框里写一次：看得见它在写，又不至于每个字都刷一遍
 const STREAM_STEP = 24
 // 草稿末尾 ++招式名：点名用这一招（++ 和名字之间不留空格）。名字对不上任何招式时不算标记，照常发送
-const NAMED_MARK = /(?<![A-Za-z0-9+])\s*\+\+([^\s+]{1,24})\s*$/
+const NAMED_MARK = /(?<![A-Za-z0-9_+])\s*\+\+([^\s+]{1,24})\s*$/
 // 草稿不超过这个字数时，默认风格自动降为精简
 const SHORT_DRAFT = 20
 // 增强最多等这么久；Sonnet 写满 1500 token 通常 20～30 秒，留一倍余量
@@ -89,6 +89,8 @@ let enhancing: AbortController | null = null
 // ++? 打开招式库时暂存的草稿：输入框里有字面板就拿不到键盘（引擎的规矩），所以把草稿收起来、清空输入框。
 // 选了一招就用它；没选就关掉面板时放回输入框
 let parked: string | null = null
+// 「用增强稿」换上之后，撤销该换回的原稿；null 表示换回按下按钮那一刻输入框里的内容
+let readyOriginal: string | null = null
 const STORE_KEY = 'prefs'
 
 // pick：这次怎么用招式库。off 不用；auto 让模型自己挑；其余是用户点名的招式名
@@ -198,7 +200,14 @@ async function setPrefs($: EngineInterface, patch: Partial<Prefs>) {
 // ---------- 招式库 ----------
 // 一招一个 .md：开头 --- 包着的几行（名称、何时用、别名、出处），后面是正文。没有"何时用"或正文的不算招式
 // 让 AI 代存时它常写成标准 YAML（值带引号、别名写成 [a, b]、--- 后面带空格），这些都认
-const unquote = (v: string) => v.trim().replace(/^(["'“「])(.*)["'”」]$/, '$2').trim()
+// 只剥成对包住整个值的那一层；值里面自己还有引号的（「甲」对比「乙」）不动
+const QUOTES: Record<string, string> = { '"': '"', "'": "'", '“': '”', '「': '」' }
+const unquote = (v: string) => {
+  const t = v.trim()
+  const close = QUOTES[t[0] ?? '']
+  const inner = close && t.length > 1 && t.endsWith(close) ? t.slice(1, -1) : null
+  return inner !== null && !inner.includes(close!) && !inner.includes(t[0]!) ? inner.trim() : t
+}
 function parsePlaybook(raw: string, fileName: string, isOwn: boolean): Playbook | null {
   const m = /^﻿?\s*---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n([\s\S]*))?$/.exec(raw)
   if (!m) return null
@@ -307,7 +316,7 @@ function parseNamed(text: string, list: readonly Playbook[]) {
       const tail = `++${p.name.toLowerCase()}`
       if (!lower.endsWith(tail)) continue
       const body = t.slice(0, t.length - tail.length)
-      if (!/[A-Za-z0-9+]$/.test(body)) return { body: body.trim(), word: p.name, hit: p as Playbook | null, many: [] as Playbook[] }
+      if (!/[A-Za-z0-9_+]$/.test(body)) return { body: body.trim(), word: p.name, hit: p as Playbook | null, many: [] as Playbook[] }
     }
   }
   const m = NAMED_MARK.exec(bare)
@@ -341,12 +350,14 @@ function catalogOf(list: readonly Playbook[]) {
 const NONE_WORDS = ['无', '不用', '没用', '未使用', '没有']
 function splitPicked(reply: string, names: readonly string[]) {
   // 模型偶尔会把整个回答包进 ``` 代码块：剥掉外面这层
-  const raw = /^\s*```[^\n]*\n([\s\S]*?)\n```\s*$/.exec(reply)?.[1] ?? reply
+  // 里面还有别的 ``` 的不算：那是正文自己以代码块开头、又以代码块结尾
+  const fenced = /^\s*```[^\n]*\n([\s\S]*?)\n```\s*$/.exec(reply)?.[1]
+  const raw = fenced !== undefined && !fenced.includes('```') ? fenced : reply
   const t = raw.trimStart()
   const nl = t.indexOf('\n')
   // 模型偶尔会给标记行或招式名加引号、括号、加粗
   const clean = (x: string) => x.replace(/^[*`"'“‘「『【《\s]+|[*`"'”’」』】》。.\s]+$/g, '')
-  const m = /^(?:选用|使用|所用|用了)?招式[:：]\s*(.*)$/.exec(clean(nl < 0 ? t : t.slice(0, nl)))
+  const m = /^(?:选用|使用|所用|用了)?招式[*_`]*[:：]\s*(.*)$/.exec(clean(nl < 0 ? t : t.slice(0, nl)))
   if (!m) return { used: [] as string[], text: raw.trim() }
   const known = (x: string) => names.includes(x) || NONE_WORDS.includes(x)
   // 像个名字：短、中间没有句读
@@ -355,9 +366,9 @@ function splitPicked(reply: string, names: readonly string[]) {
   // （比如"招式：无，先别发布"），整段保留
   const marks = (list: string[]) => list.every(known) || (list.some(x => names.includes(x)) && list.every(nameLike))
   // 先只按顿号逗号拆（招式名里可以有空格），不行再连空格一起拆
-  let tokens = (m[1] ?? '').split(/[、,，]+/).map(clean).filter(Boolean)
+  let tokens = (m[1] ?? '').split(/[、,，+＋/｜|]+/).map(clean).filter(Boolean)
   if (!marks(tokens)) {
-    tokens = (m[1] ?? '').split(/[、,，\s]+/).map(clean).filter(Boolean)
+    tokens = (m[1] ?? '').split(/[、,，+＋/｜|\s]+/).map(clean).filter(Boolean)
     if (!tokens.every(known)) return { used: [] as string[], text: raw.trim() }
   }
   return { used: [...new Set(tokens.filter(x => names.includes(x)))], text: (nl < 0 ? '' : t.slice(nl + 1)).trim() }
@@ -370,22 +381,33 @@ function partialBody(raw: string, names: readonly string[] | null) {
   if (t.length < 4) return null
   // 以 ``` 开头的等写完再说：最后落地时会把外面这层剥掉
   if (t.startsWith('```')) return null
-  if (!/^[*"“「『]*(?:选用|使用|所用|用了)?招式[:：]/.test(t)) return t
+  if (!/^[*"“「『]*(?:选用|使用|所用|用了)?招式[*_`]*[:：]/.test(t)) return t
   return t.includes('\n') ? splitPicked(t, names).text : null
 }
 
+// 还没填的缺口（增强留下的【待补充：…】）
+const GAP = /【待补充[:：][^】\n]*】/
 // 把一段提示词放进输入框：【…】是要用户自己填的地方，标成醒目的颜色，光标停在第一个上面，不用按方向键去找
 const SLOT = /【[^】\n]{0,60}】/g
 function fillSlots($: EngineInterface, text: string) {
   const slots = [...text.matchAll(SLOT)].map(m => ({ start: m.index, end: m.index + m[0].length }))
   if (!slots.length) return $.prompt.fill({ text, mode: 'replace' })
-  return $.prompt.fill({ text, mode: 'replace', cursor: slots[0]!.start, decorations: slots.map(r => ({ ...r, color: 'warning', bold: true })) })
+  // 有【待补充】就停在它上面：那是一定要填的；别的【】可能是用户自己写的书名、栏目名
+  const gap = text.search(GAP)
+  return $.prompt.fill({ text, mode: 'replace', cursor: gap >= 0 ? gap : slots[0]!.start, decorations: slots.map(r => ({ ...r, color: 'warning', bold: true })) })
 }
-// 还没填的缺口（增强留下的【待补充：…】）
-const GAP = /【待补充[:：][^】\n]*】/
 
 // 输入框里现在的草稿，去掉末尾的 ++ 标记
 const draftNow = async ($: EngineInterface) => (await $.prompt.read()).text.replace(BROWSE_MARK, '').replace(ENHANCE_MARK, '').trim()
+
+// 取走开招式库时收起来的草稿。招式库在宽窗口里是靠边常驻的，收起之后用户可能又在输入框里打了字：
+// 两段接在一起（收起的在前），哪边都不丢。shown 是输入框里现在那一段
+async function takeDraft($: EngineInterface) {
+  const held = parked
+  parked = null
+  const shown = await draftNow($)
+  return { held, shown, text: [held, shown].filter(Boolean).join('\n') }
+}
 
 // 提交被拦下后，引擎会把被拦的那段文字放回输入框；要动输入框得等它放完，不然会被盖掉。
 // 会话在等的这一下里结束，等待会被掐掉，那不算错；run 自己出的错照常往外抛。
@@ -503,6 +525,7 @@ async function enhance($: EngineInterface, draft: string, { from = 'button', for
   await update($, busy, () => 'enhancing')
   await update($, note, () => null)
   await update($, ready, () => null)
+  readyOriginal = null
   // 旧的"下一步"不清掉，会一直挡在增强结果前面
   await update($, suggestion, () => null)
   // 这次增强最后一次写进输入框的内容；null 是还没写过
@@ -513,15 +536,23 @@ async function enhance($: EngineInterface, draft: string, { from = 'button', for
     const now = (await $.prompt.read()).text.trim()
     return written !== null ? now === written.trim() : now === '' || now === text || now === submitted.trim()
   }
-  // 取消或失败：输入框还是我们认得的样子，就换回干净的原稿（去掉 ++ 标记、去掉写了半截的改写）；用户改过就不碰
+  // 写了半截的改写一旦进了输入框，原稿就只剩撤销里这一份：写第一截时存进去，存之前的旧值记在 prevUndo
+  let kept = false
+  let prevUndo: string | null = null
+  // 取消或失败：输入框还是我们认得的样子，就换回干净的原稿（去掉 ++ 标记、去掉写了半截的改写）；用户改过就不碰。
+  // 返回输入框现在是不是原稿
   const restore = async () => {
-    if (!(await untouched())) return
-    if ((await $.prompt.read()).text.trim() !== text) await $.prompt.fill({ text, mode: 'replace' })
+    if (!(await untouched())) return false
+    if ((await $.prompt.read()).text.trim() === text) return true
+    return (await $.prompt.fill({ text, mode: 'replace' })).isFilled
   }
   const giveUp = async (why: string) => {
-    await update($, note, () => why)
-    pin($, `✨ ${why}`)
-    await restore()
+    const back = await restore()
+    // 原稿已经回到输入框：撤销恢复成这次增强之前的样子。没回去（用户在半截改写上动过）：原稿留在撤销里，并说清楚
+    if (kept && back) await update($, undo, () => prevUndo)
+    const said = kept && !back ? why.replace('原稿未改动', '输入框你改过，没有动它；原稿按撤销（ctrl+x u）换回') : why
+    await update($, note, () => said)
+    pin($, `✨ ${said}`)
     return true
   }
   try {
@@ -562,7 +593,14 @@ async function enhance($: EngineInterface, draft: string, { from = 'button', for
         const part = partialBody(raw, names)
         if (part && part.length - (written?.length ?? 0) >= STREAM_STEP) {
           if (!(await untouched())) edited = true
-          else if ((await $.prompt.fill({ text: part, mode: 'replace' })).isFilled) written = part
+          else if ((await $.prompt.fill({ text: part, mode: 'replace' })).isFilled) {
+            if (!kept) {
+              prevUndo = await read($, undo)
+              await update($, undo, () => text)
+              kept = true
+            }
+            written = part
+          }
         }
       }
     } catch (err) {
@@ -593,7 +631,9 @@ async function enhance($: EngineInterface, draft: string, { from = 'button', for
     if (edited || !(await untouched())) {
       // 等的这会儿用户自己改了输入框：不覆盖，把增强稿留着，由他决定换不换
       await update($, ready, () => picked.text)
-      await update($, note, () => `增强稿已备好（${how}）。你中途改了输入框，没有覆盖；点「用增强稿」换上`)
+      // 输入框里是改过的半截改写时，换上增强稿之后撤销仍要能回到最初的原稿
+      readyOriginal = kept ? text : null
+      await update($, note, () => `增强稿已备好（${how}）。你中途改了输入框，没有覆盖；点「用增强稿」换上${kept ? '，原稿按撤销换回' : ''}`)
       pin($, '✨ 增强稿已备好，没有覆盖你刚改的内容 · 点助手栏的「用增强稿」换上')
       return true
     }
@@ -616,12 +656,11 @@ async function usePlaybook($: EngineInterface, pb: Playbook) {
     return
   }
   // 先取走暂存的草稿再关面板：关面板的钩子看到没有暂存，就不会多放一次
-  const held = parked
-  parked = null
+  const { held, shown, text } = await takeDraft($)
   await $.ui.close({ id: PLAYBOOK_PANE })
-  const taken = await applyPlaybook($, pb, held ?? (await draftNow($)))
+  const taken = await applyPlaybook($, pb, text, shown)
   // 这一招没用上（输入框不可写之类）：把收起来的草稿放回去，不能让它凭空消失
-  if (!taken && held && !(await $.prompt.read()).text.trim()) await $.prompt.fill({ text: held, mode: 'replace' })
+  if (!taken && held && (await draftNow($)) === shown) await $.prompt.fill({ text, mode: 'replace' })
 }
 
 // 面板里点「存成新招式」：不另做一套存法，把草稿包成一句请求放回输入框，回车后由主对话里的 Claude 起名、写"何时用"、查重名再存
@@ -630,12 +669,11 @@ async function savePlaybook($: EngineInterface) {
     $.ui.toast('正在增强，等它完成或点取消')
     return
   }
-  const draft = parked ?? (await draftNow($))
-  if (!draft) {
+  if (!parked && !(await draftNow($))) {
     $.ui.toast('先把要存的提示词放进输入框，再点这里')
     return
   }
-  parked = null
+  const { text: draft } = await takeDraft($)
   await $.ui.close({ id: PLAYBOOK_PANE })
   const filled = await $.prompt.fill({ text: `把下面这段提示词存进招式库：\n\n${draft}`, mode: 'replace' })
   if (!filled.isFilled) {
@@ -649,9 +687,9 @@ async function savePlaybook($: EngineInterface) {
   pin($, '✨ 回车后由 Claude 存进招式库 · 不存了按 ctrl+x u 换回原稿')
 }
 
-// 返回这一招有没有用上
-async function applyPlaybook($: EngineInterface, pb: Playbook, draft: string): Promise<boolean> {
-  if (draft && !isWhole(pb)) return enhance($, draft, { forced: pb })
+// 返回这一招有没有用上。shown：输入框里现在显示的那一段（和 draft 不一样时要告诉增强，不然它会当成用户中途改了稿）
+async function applyPlaybook($: EngineInterface, pb: Playbook, draft: string, shown = draft): Promise<boolean> {
+  if (draft && !isWhole(pb)) return enhance($, draft, { forced: pb, submitted: shown })
   // 增强正在往输入框里写的时候，不能再塞一份模板进去
   if ((await read($, busy)) === 'enhancing') {
     $.ui.toast('正在增强，等它完成或点取消')
@@ -679,10 +717,18 @@ async function undoEnhance($: EngineInterface, original: string) {
 
 // 状态栏是另一个进程，Claude Code 不告诉它窗口有多宽；画助手栏时这边知道，写到临时目录里转告它，
 // 它才能按窗口宽度决定省略什么。文件名里带会话号：同时开着的几个窗口宽度各不相同
-let sharedCols = 0
+// 记的是"哪个会话、多宽"：/clear 之后会话号换了、宽度没变，也要给新会话再写一份
+let sharedKey = ''
 async function shareWidth($: EngineInterface, cols: number) {
-  const tmp = ((await $.env.get('TMPDIR')) ?? (await $.env.get('TEMP')) ?? (await $.env.get('TMP')) ?? '/tmp').replace(/[\\/]+$/, '')
-  await $.fs.write(`${tmp}/cc-statusline-cols-${await $.session.id()}.json`, JSON.stringify({ cols }))
+  const id = await $.session.id()
+  if (sharedKey === `${id}:${cols}`) return
+  sharedKey = `${id}:${cols}`
+  // 要和状态栏那边 Node 的 os.tmpdir() 算出同一个目录：Windows 只认 TEMP、TMP（Git Bash 里设的 TMPDIR 它不看），别的系统先认 TMPDIR
+  const tmp = ((await $.env.get('OS')) === 'Windows_NT'
+    ? ((await $.env.get('TEMP')) ?? (await $.env.get('TMP')) ?? `${(await $.env.get('SystemRoot')) ?? 'C:\\Windows'}\\temp`)
+    : ((await $.env.get('TMPDIR')) ?? (await $.env.get('TMP')) ?? (await $.env.get('TEMP')) ?? '/tmp')
+  ).replace(/[\\/]+$/, '')
+  await $.fs.write(`${tmp}/cc-statusline-cols-${id}.json`, JSON.stringify({ cols }))
 }
 
 const SAVE_RULE = {
@@ -723,7 +769,8 @@ async function grabKeyboard($: EngineInterface) {
   // 增强正在往输入框里写：不动输入框
   if ((await read($, busy)) === 'enhancing') return
   if (!(await $.prompt.read()).text.trim()) return
-  parked = (await draftNow($)) || null
+  // 已经收着一段（面板开着时又打了字再按一次）：接在后面，不拿新的盖掉旧的
+  parked = (await takeDraft($)).text || null
   await $.prompt.fill({ text: '', mode: 'replace' })
   await $.ui.open({ id: PLAYBOOK_PANE, title: '招式库', focus: true, closeOnEscape: true })
 }
@@ -753,9 +800,9 @@ export const register: Register = on => {
   on('ui.close', async ($, e, next) => {
     const result = await next(e)
     if (e.id === PLAYBOOK_PANE && parked !== null) {
-      const held = parked
-      parked = null
-      await $.prompt.fill({ text: held, mode: 'replace' })
+      // 面板开着的时候用户可能又在输入框里打了字：收起的那段接在前面放回去，不盖掉新打的
+      const { text } = await takeDraft($)
+      await $.prompt.fill({ text, mode: 'replace' })
     }
     return result
   })
@@ -764,7 +811,7 @@ export const register: Register = on => {
   on('prompt.autocomplete', { token: /\+\+[^\s+]*$/ }, async ($, e, next) => {
     const base = await next(e)
     // ++ 前面紧挨着英文或数字的是正文（c++、i++），不弹
-    const m = /^(.*?)(?<![A-Za-z0-9+])\+\+([^\s+]*)$/.exec(e.token)
+    const m = /^(.*?)(?<![A-Za-z0-9_+])\+\+([^\s+]*)$/.exec(e.token)
     if (!m) return base
     const q = (m[2] ?? '').toLowerCase()
     const now = await $.clock.now()
@@ -782,10 +829,12 @@ export const register: Register = on => {
       if (p.aliases.some(a => a.toLowerCase().includes(q))) return 2
       return p.when.toLowerCase().includes(q) ? 3 : -1
     }
-    const rows = (await read($, playbooks))
+    const all = await read($, playbooks)
+    // 已经打全了一招的名字：只再提示名字更长的（「方案」之后还有「方案评审」），别名和用途沾边的不再陪着弹，不然菜单一直挡着回车
+    const exact = !!q && all.some(p => p.name.toLowerCase() === q)
+    const rows = all
       .map((p, i) => ({ p, i, r: rank(p) }))
-      // 已经打全了的不再提示，不然菜单一直挡着
-      .filter(x => x.r >= 0 && x.p.name.toLowerCase() !== q)
+      .filter(x => x.r >= 0 && x.p.name.toLowerCase() !== q && (!exact || x.p.name.toLowerCase().startsWith(q)))
       .sort((a, b) => a.r - b.r || a.i - b.i)
       .slice(0, 30)
       .map(({ p }) => ({ text: `${m[1] ?? ''}++${p.name}`, label: `++${p.name}`, description: `${p.isOwn ? '我攒的 · ' : ''}${isWhole(p) ? '整段用 · ' : ''}${p.when}` }))
@@ -925,11 +974,9 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const width = e.viewport?.columns ?? 0
-    if (width && width !== sharedCols) {
-      sharedCols = width
-      // 没写成（临时目录不让写）不影响别的：状态栏拿不到宽度时按最窄的排法显示。下次宽度变了再试
-      void shareWidth($, width).catch(() => {})
-    }
+    // 只转告终端的宽度：桌面端、网页端的视口和状态栏不是一回事。
+    // 没写成（临时目录不让写）不影响别的：状态栏拿不到宽度时按最窄的排法显示。下次宽度变了再试
+    if (width && e.surface === 'terminal') void shareWidth($, width).catch(() => {})
     const state = await read($, busy)
     if (e.props.hasSurvey || e.props.view?.agentId) return next(e)
 
@@ -1003,9 +1050,13 @@ export const register: Register = on => {
               hotkey="r"
               onPress={async () => {
                 const current = (await $.prompt.read()).text
-                await $.prompt.fill({ text: rd, mode: 'replace' })
+                if (!(await fillSlots($, rd)).isFilled) {
+                  await update($, note, () => '输入框暂时不可写，增强稿还留着，稍后再点')
+                  return
+                }
                 await update($, ready, () => null)
-                await update($, undo, () => current.trim() || null)
+                await update($, undo, () => readyOriginal ?? (current.trim() || null))
+                readyOriginal = null
                 await update($, note, () => '已换上增强稿，检查后回车；不满意按撤销')
                 pin($, '✨ 已换上增强稿 · 回车发送 · 不满意按 ctrl+x u 换回刚才的内容')
               }}

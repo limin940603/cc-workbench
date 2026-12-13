@@ -246,7 +246,7 @@ test('++招式名 对得上好几招时拦下来让用户挑；整段用的招�
 test('输入框里打 ++ 弹出招式清单：能按名字、别名、何时用筛选；c++ 这种正文不弹', async ($, on) => {
   mock.store(on)
   mock.clock(on)
-  library(on)
+  library(on, { ...OWN, '方案.md': card('方案', '写方案', '写【方案】。'), '方案评审.md': card('方案评审', '评审别人的方案', '评审【方案】。') })
   on('command.register', (_$, e) => ({ value: { command: (e as any).name } }) as any)
   on('session.start', (_$, e) => ({ cwd: (e as any).cwd }) as any)
   on('prompt.autocomplete', () => ({ suggestions: [] }) as any)
@@ -270,6 +270,9 @@ test('输入框里打 ++ 弹出招式清单：能按名字、别名、何时用�
   // 已经打全了就不再弹；正文里的 c++ 不弹
   expect(await ask('推送又漏了 ++根因排查')).toEqual([])
   expect(await ask('我想学 c++')).toEqual([])
+  // 打全了「方案」：只再提示名字更长的「方案评审」，名字里带"方案"的「客户 方案！」不再陪着弹
+  expect((await ask('写一份 ++方')).map(r => r.label)).toEqual(['++方案', '++方案评审', '++客户 方案！'])
+  expect((await ask('写一份 ++方案')).map(r => r.label)).toEqual(['++方案评审'])
 })
 
 test('增强还在跑时用户自己改了输入框：不覆盖他新打的字，增强稿留着等他点「用增强稿」', async ($, on) => {
@@ -575,4 +578,113 @@ test('招式库面板「存成新招式」：把草稿包成一句请求放回�
   await again.press({ key: 'save' })
   expect(box.fills.length).toBe(before)
   await again.unmount()
+})
+
+test('改写已经写了半截进输入框，这时用户动了输入框：原稿留在撤销里，换上增强稿之后也能撤回原稿', async ($, on) => {
+  mock.store(on)
+  library(on)
+  const original = '把首页加载速度优化一下，现在首屏要等五六秒'
+  const better = '把首页首屏加载时间从五六秒降到两秒以内：先量出最慢的三处，再逐个处理，每处改完报改前改后的数字。'
+  const box = { draft: original, fills: [] as string[] }
+  on('prompt.read', () => ({ value: { text: box.draft, cursor: box.draft.length } }) as any)
+  // 第一次写进去的是流式的半截稿：模拟用户紧跟着在它后面敲了一个字
+  on('prompt.fill', (_$: unknown, e: any) => {
+    box.fills.push(e.text)
+    box.draft = box.fills.length === 1 ? `${e.text}！` : e.text
+    return { isFilled: true } as any
+  })
+  on('session.messages', () => ({ value: [] }) as any)
+  on('model.complete', () => ({ value: { isAnswered: true, text: `招式：无\n\n${better}`, usage: { inputTokens: 1, outputTokens: 1 } } }) as any)
+  const ui = await $.ui.mount({ plugin: 'cc-copilot', surface: 'terminal', ...BAND } as any)
+  await ui.redraw()
+  await ui.press({ key: 'enhance' })
+  // 用户动过，不再覆盖；原稿这时只在撤销里
+  expect(box.draft).toBe(`${better}！`)
+  await ui.redraw()
+  expect(await ui.find({ type: 'Text', text: /增强稿已备好.*原稿按撤销换回/ })).toBeDefined()
+  await ui.press({ key: 'ready' })
+  expect(box.draft).toBe(better)
+  await ui.redraw()
+  await ui.press({ key: 'undo' })
+  expect(box.draft).toBe(original)
+  await ui.unmount()
+})
+
+test('招式库开着时又在输入框里打了字：存招式、再开一次、选招都不丢字，收起的那段接在前面', async ($, on) => {
+  const asked: { prompt: string }[] = []
+  mock.store(on)
+  const clock = mock.clock(on)
+  library(on)
+  const box = composer(on, '')
+  on('ui.open', () => ({ value: { isPlaced: true } }) as any)
+  on('ui.close', () => ({ value: undefined }) as any)
+  on('ui.toast', () => ({ value: undefined }) as any)
+  on('session.messages', () => ({ value: [] }) as any)
+  on('model.complete', (_$, e) => {
+    asked.push({ prompt: flat(e.prompt) })
+    return { value: { isAnswered: true, text: '招式：根因排查\n\n排查登录和注册两个页面', usage: { inputTokens: 1, outputTokens: 1 } } } as any
+  })
+  on('prompt.submit', (_$, e) => ({ text: e.text }) as any)
+  const park = async (text: string) => {
+    await $.prompt.submit({ text: `${text} ++？`, origin: { kind: 'composer' } } as any)
+    box.draft = `${text} ++？`
+    await clock.advance(200)
+    expect(box.draft).toBe('')
+  }
+
+  // 点「存成新招式」：收起的那段和后打的字都在（关面板放回草稿走的是同一个取稿函数，测试环境触发不了关面板，那条真机测）
+  await park('登录页点了没反应')
+  box.draft = '注册页也一样'
+  const first = await $.ui.mount({ ...PANE, surface: 'terminal' } as any)
+  await first.press({ key: 'save' })
+  expect(box.draft).toBe('把下面这段提示词存进招式库：\n\n登录页点了没反应\n注册页也一样')
+  await first.unmount()
+  box.draft = ''
+
+  // 面板开着又打了字，再开一次招式库：两段都收着
+  await park('登录页点了没反应')
+  box.draft = '注册页也一样 ++？'
+  await $.prompt.submit({ text: '注册页也一样 ++？', origin: { kind: 'composer' } } as any)
+  await clock.advance(200)
+  expect(box.draft).toBe('')
+  // 这时又打了一句再选招：三段都交给模型，一句不少
+  box.draft = '昨天还好好的'
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' } as any)
+  await pane.press({ key: 'pick-根因排查' })
+  expect(asked[0]?.prompt.endsWith('草稿：\n登录页点了没反应\n注册页也一样\n昨天还好好的')).toBe(true)
+  expect(box.draft).toBe('排查登录和注册两个页面')
+  await pane.unmount()
+})
+
+test('标记行和补全的边角：正文首尾都是代码块不被剥坏；**招式**：和加号分隔都认；光标停在【待补充】上', async ($, on) => {
+  mock.store(on)
+  library(on)
+  const fills: { text: string; cursor?: number }[] = []
+  const box = { draft: '' }
+  on('prompt.read', () => ({ value: { text: box.draft, cursor: box.draft.length } }) as any)
+  on('prompt.fill', (_$: unknown, e: any) => {
+    fills.push({ text: e.text, cursor: e.cursor })
+    box.draft = e.text
+    return { isFilled: true } as any
+  })
+  const twoBlocks = '```sql\nSELECT 1;\n```\n对比下面这段，说明两者输出为什么不同：\n```json\n{"a":1}\n```'
+  const replies = [twoBlocks, '**招式**：根因排查 + 第一性原理\n\n给《克劳德队长》的【栏目名】查问题：【待补充：哪一期】打不开']
+  on('session.messages', () => ({ value: [] }) as any)
+  on('model.complete', () => ({ value: { isAnswered: true, text: replies.shift(), usage: { inputTokens: 1, outputTokens: 1 } } }) as any)
+  on('prompt.submit', (_$, e) => ({ text: e.text }) as any)
+
+  await $.prompt.submit({ text: '对比这两段的输出，说清楚差别在哪里 ++', origin: { kind: 'composer' } } as any)
+  await new Promise(r => setTimeout(r, 0))
+  expect(box.draft).toBe(twoBlocks)
+
+  box.draft = ''
+  await $.prompt.submit({ text: '这一期打不开，帮我查查是哪里出了问题 ++', origin: { kind: 'composer' } } as any)
+  await new Promise(r => setTimeout(r, 0))
+  expect(box.draft.startsWith('给《克劳德队长》')).toBe(true)
+  // 光标在【待补充】上，不在前面的【栏目名】上
+  expect(fills.at(-1)?.cursor).toBe(box.draft.indexOf('【待补充'))
+
+  // foo_++ 是正文，不当成增强标记
+  const code = await $.prompt.submit({ text: '变量名 foo_++', origin: { kind: 'composer' } } as any)
+  expect((code as any).drop).toBeUndefined()
 })

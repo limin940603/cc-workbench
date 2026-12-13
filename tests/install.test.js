@@ -230,3 +230,32 @@ test('状态栏：实际回答的模型和会话默认不同时，显示实际�
   assert.doesNotMatch(b, /上轮实际/);
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('状态栏：额度缓存认 ISO 重置时间、空对象不冲掉缓存；仓库子目录里也显示分支', () => {
+  const statusline = path.join(__dirname, '..', 'files', 'statusline.js');
+  const strip = (s) => s.replace(/\x1b\[[0-9;]*m/g, '');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ccwb-rl-'));
+  const env = { ...process.env, TMPDIR: tmp, TEMP: tmp, TMP: tmp, CC_STATUS_COLUMNS: '160' };
+  for (const k of ['CC_STATUS_TITLE', 'CC_STATUS_SHOW_ACCOUNT', 'CC_STATUS_SHOW_5H', 'CC_STATUS_SHOW_SESSION']) delete env[k];
+  const run = (inp) => strip(spawnSync(process.execPath, [statusline], { input: JSON.stringify(inp), encoding: 'utf8', env }).stdout).split('\n');
+  const sub = path.join(tmp, 'repo', 'src', 'deep');
+  fs.mkdirSync(path.join(tmp, 'repo', '.git'), { recursive: true });
+  fs.mkdirSync(sub, { recursive: true });
+  fs.writeFileSync(path.join(tmp, 'repo', '.git', 'HEAD'), 'ref: refs/heads/feature/x\n');
+  const base = { model: { display_name: 'Opus 5.5' }, cwd: sub, workspace: { project_dir: sub } };
+  const soon = new Date(Date.now() + 3 * 3600 * 1000).toISOString();
+  // 第一帧带额度（重置时间是 ISO 字符串）
+  assert.match(run({ ...base, rate_limits: { seven_day: { used_percentage: 41, resets_at: soon } } })[0], /deep · feature\/x .*本周 .*41%/);
+  // 第二帧给了个空对象、第三帧干脆没给：都沿用刚才的值
+  assert.match(run({ ...base, rate_limits: {} })[0], /本周 .*41%/);
+  assert.match(run(base)[0], /本周 .*41%/);
+  // 窗口已经重置的不再信
+  const past = new Date(Date.now() - 60 * 1000).toISOString();
+  run({ ...base, rate_limits: { seven_day: { used_percentage: 99, resets_at: past } } });
+  assert.doesNotMatch(run(base)[0], /本周/);
+  // 显示名带 Claude 前缀时，同一个模型不报"上轮实际"
+  const tp = path.join(tmp, 't.jsonl');
+  fs.writeFileSync(tp, JSON.stringify({ type: 'assistant', message: { model: 'claude-haiku-4-5-20251001', content: [] } }) + '\n');
+  assert.doesNotMatch(run({ ...base, transcript_path: tp, model: { display_name: 'Claude Haiku 4.5' } })[0], /上轮实际/);
+  fs.rmSync(tmp, { recursive: true, force: true });
+});

@@ -168,7 +168,14 @@ const RL_CACHE = path.join(os.tmpdir(), 'cc-statusline-rate-limits.json');
 const RL_MAX_AGE = 600;
 function rateLimits(rl) {
   const now = Date.now() / 1000;
-  if (rl) {
+  // 重置时间可能是秒、毫秒或 ISO 字符串，统一成秒再比
+  const secs = (ts) => {
+    const n = Number(ts);
+    const v = typeof ts === 'string' && !Number.isFinite(n) ? Date.parse(ts) / 1000 : n > 1e11 ? n / 1000 : n;
+    return Number.isFinite(v) ? v : 0;
+  };
+  // 空对象不算有数据：不拿它冲掉刚才还好好的缓存
+  if (rl && (rl.five_hour || rl.seven_day)) {
     const prev = readJSON(RL_CACHE);
     if (!prev || JSON.stringify(prev.rl) !== JSON.stringify(rl) || now - prev.at > RL_MAX_AGE / 2) {
       try { fs.writeFileSync(RL_CACHE, JSON.stringify({ rl, at: now })); } catch {}
@@ -180,15 +187,22 @@ function rateLimits(rl) {
   const live = {};
   for (const k of ['five_hour', 'seven_day']) {
     const w = c.rl[k];
-    if (w && (!w.resets_at || w.resets_at > now)) live[k] = w;
+    if (w && (!w.resets_at || secs(w.resets_at) > now)) live[k] = w;
   }
   return Object.keys(live).length ? live : null;
 }
 
 // ---------- 当前分支 ----------
 // 只读 .git/HEAD，不起 git 进程：状态栏每秒刷新好几次，起进程太贵
-function gitBranch(dir) {
+function gitBranch(start) {
   try {
+    // 在仓库的子目录里开的会话：往上找到有 .git 的那一层（最多 8 层）
+    let dir = start;
+    for (let i = 0; i < 8 && !fs.existsSync(path.join(dir, '.git')); i++) {
+      const up = path.dirname(dir);
+      if (up === dir) return '';
+      dir = up;
+    }
     let git = path.join(dir, '.git');
     // 工作树和子模块里 .git 是一个写着真实位置的文件
     if (fs.statSync(git).isFile()) {
@@ -262,7 +276,7 @@ process.stdin.on('end', () => {
   // 输入里的 model/effort 只是会话默认；上一轮实际由别的模型回答时，实际模型放前面，默认值退为注释，免得被当成实际用的模型
   // 同一个模型在两处的写法不一样（记录里带日期后缀，输入里可能只有显示名），抹平了再比
   const same = (a, b) => {
-    const norm = (v) => String(v || '').replace(/\[1m\]$/i, '').replace(/-\d{8}$/, '').replace(/\s*\(1M\)$/i, '').trim().toLowerCase();
+    const norm = (v) => String(v || '').replace(/\[1m\]$/i, '').replace(/-\d{8}$/, '').replace(/\s*\(1M\)$/i, '').trim().toLowerCase().replace(/^claude[\s-]+/, '');
     return norm(a) === norm(b) || norm(modelName(a)) === norm(b);
   };
   const actual = st.lastModel && !same(st.lastModel, inp.model?.id) && !same(st.lastModel, shown) ? st.lastModel : '';
