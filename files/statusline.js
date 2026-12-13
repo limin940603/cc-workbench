@@ -1,13 +1,18 @@
 #!/usr/bin/env node
-// 工作台状态栏：模型/项目/账号/时长、上下文、配置数、工具统计、运行中任务与子代理、令牌。
+// 工作台状态栏：平时两行。第 1 行模型、项目和分支、上下文、周额度；第 2 行时长、改动行数、配置数、工具统计。
+// 有命令或子代理在跑时再往下加行。账号、标题、5 小时额度默认不占地方（见下面几个开关）。
 // 零依赖；转录文件按偏移增量解析并缓存，避免长会话每次全量读取拖慢刷新。
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const TITLE = process.env.CC_STATUS_TITLE || 'Claude Code';
-// 录屏、截图分享时可以隐藏账号：CC_STATUS_HIDE_ACCOUNT=1
-const HIDE_ACCOUNT = process.env.CC_STATUS_HIDE_ACCOUNT === '1';
+// 标题：设了才显示（install.js --title 会写这个变量）
+const TITLE = process.env.CC_STATUS_TITLE || '';
+// 账号和套餐默认不显示；多账号切换的人可以打开：CC_STATUS_SHOW_ACCOUNT=1
+const SHOW_ACCOUNT = process.env.CC_STATUS_SHOW_ACCOUNT === '1';
+// 5 小时额度平时不显示，用到这个比例才出现；想一直看设 CC_STATUS_SHOW_5H=1
+const SHOW_5H = process.env.CC_STATUS_SHOW_5H === '1';
+const FIVE_HOUR_WARN = 70;
 const HOME = os.homedir();
 // 配色原则：灰阶为主，橙色只给标题，青色只给"正在运行"，黄/红只在告警时出现。
 // 只用 16 色和 256 色里两端主题都清楚的颜色；不用蓝色（Windows 终端默认主题里太暗）。
@@ -123,6 +128,23 @@ function ingest(st, d) {
   }
 }
 
+// ---------- 当前分支 ----------
+// 只读 .git/HEAD，不起 git 进程：状态栏每秒刷新好几次，起进程太贵
+function gitBranch(dir) {
+  try {
+    let git = path.join(dir, '.git');
+    // 工作树和子模块里 .git 是一个写着真实位置的文件
+    if (fs.statSync(git).isFile()) {
+      const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(git, 'utf8'));
+      if (!m) return '';
+      git = path.resolve(dir, m[1].trim());
+    }
+    const head = fs.readFileSync(path.join(git, 'HEAD'), 'utf8').trim();
+    const ref = /^ref:\s*refs\/heads\/(.+)$/.exec(head);
+    return ref ? ref[1] : head.slice(0, 7); // 游离状态显示短提交号
+  } catch { return ''; }
+}
+
 // ---------- 配置计数 ----------
 function countConfig(cwd, projectDir) {
   let md = 0, mcp = 0, hooks = 0;
@@ -166,11 +188,6 @@ process.stdin.on('end', () => {
   const st = parseTranscript(inp.transcript_path);
   const lines = [];
 
-  // 第 1 行：模型 | 项目 | 会话 | 账号 · 套餐 | 时长
-  const oa = (readJSON(path.join(HOME, '.claude.json')) || {}).oauthAccount || {};
-  const plan = { claude_max: 'Claude Max', claude_pro: 'Claude Pro', claude_team: 'Claude Team', claude_enterprise: 'Claude Enterprise' }[oa.organizationType] || '';
-  // 邮箱打码：截图发内容时不暴露完整账号
-  const email = (oa.emailAddress || '').replace(/^(.{4}).*(@.*)$/, '$1***$2');
   // 推理强度跟模型放一起：两者共同决定这一轮的质量和消耗
   const effort = typeof inp.effort === 'string' ? inp.effort : inp.effort?.level;
   const shown = inp.model?.display_name || inp.model?.id || 'Claude';
@@ -179,19 +196,9 @@ process.stdin.on('end', () => {
   const head = actual
     ? paint('bold', modelName(actual)) + paint('dim', ` 上轮实际 · 默认 ${shown}${effort ? ' · ' + effort : ''}`)
     : paint('bold', shown) + (effort ? paint('dim', ' · ' + effort) : '');
-  const l1 = [head, path.basename(projectDir) || projectDir];
-  if (inp.session_name) l1.push(paint('dim', clipW(inp.session_name, 28)));
-  if (!HIDE_ACCOUNT && (email || plan)) l1.push(paint('dim', [email, plan].filter(Boolean).join(' · ')));
-  if (inp.cost?.total_duration_ms) l1.push(paint('dim', fmtDur(inp.cost.total_duration_ms)));
-  lines.push(l1.join(sep));
 
-  // 标题 + 配置数（静态信息并一行，省出空间给动态信息）
-  const cfg = countConfig(cwd, projectDir);
-  lines.push(paint('orange', TITLE) + '  ' + paint('dim', `${cfg.md} CLAUDE.md · ${cfg.mcp} MCPs · ${cfg.hooks} 钩子`));
-
-  // 余量一行：上下文 | 5 小时额度 | 周额度
-  // 8 格进度条：三段并排时整行控制在 80 列左右，窄窗口也不折行
-  const BAR = 8;
+  // 5 格进度条：一行里放得下模型、项目和两段余量
+  const BAR = 5;
   const bar = (p) => {
     p = Math.max(0, Math.min(100, Math.round(p || 0)));
     // 用量正常时不上色，颜色留给需要注意的时候；有用量但不足一格时也亮一格，避免"用了却全空"
@@ -206,21 +213,45 @@ process.stdin.on('end', () => {
   const cw = inp.context_window || {};
   const size = cw.context_window_size || (/1m|1M/.test(inp.model?.id || inp.model?.display_name || '') ? 1e6 : 2e5);
   const ctxPct = cw.used_percentage ?? (st.lastCtx ? (st.lastCtx / size) * 100 : 0);
-  const quota = [`${paint('dim', '上下文')} ${bar(ctxPct)}`];
+
+  // 第 1 行：模型 │ 项目 · 分支 │ 上下文 │ 周额度（5 小时额度只在快用完时插进来）
+  // 越靠右越不要紧：窗口窄被截断时，先丢的是重置时间
+  const branch = gitBranch(projectDir);
+  const l1 = [head, (path.basename(projectDir) || projectDir) + (branch ? paint('dim', ' · ' + clipW(branch, 24)) : ''), `${paint('dim', '上下文')} ${bar(ctxPct)}`];
   const rl = inp.rate_limits; // 仅订阅账号登录时有
   if (rl) {
-    // 5 小时窗口刚重置、还没用量时字段可能暂缺，显示 0% 而不是整段消失
     const fh = rl.five_hour || {};
-    quota.push(`${paint('dim', '5小时')} ${bar(fh.used_percentage)}${reset(fh.resets_at, false)}`);
-    if (rl.seven_day) quota.push(`${paint('dim', '本周')} ${bar(rl.seven_day.used_percentage)}${reset(rl.seven_day.resets_at, true)}`);
+    if (SHOW_5H || (fh.used_percentage || 0) >= FIVE_HOUR_WARN) l1.push(`${paint('dim', '5小时')} ${bar(fh.used_percentage)}${reset(fh.resets_at, false)}`);
+    if (rl.seven_day) l1.push(`${paint('dim', '本周')} ${bar(rl.seven_day.used_percentage)}${reset(rl.seven_day.resets_at, true)}`);
   }
-  lines.push(quota.join(sep));
+  lines.push(l1.join(sep));
 
-  // 工具统计（按次数降序，最多 6 个）
-  const tools = Object.entries(st.tools).sort((a, b) => b[1].ok + b[1].err - a[1].ok - a[1].err).slice(0, 6);
-  if (tools.length) {
-    lines.push(tools.map(([n, t]) => paint('dim', `${n} ${t.ok}`) + (t.err ? paint('red', ` ✗${t.err}`) : '')).join(paint('dim', ' · ')));
+  // 第 2 行（整行灰）：标题 · 会话名 · 账号 │ 时长 · 本会话改动行数 │ 配置数 │ 工具统计
+  const l2 = [];
+  const who = [];
+  if (TITLE) who.push(paint('orange', TITLE));
+  if (inp.session_name) who.push(paint('dim', clipW(inp.session_name, 28)));
+  if (SHOW_ACCOUNT) {
+    const oa = (readJSON(path.join(HOME, '.claude.json')) || {}).oauthAccount || {};
+    const plan = { claude_max: 'Max', claude_pro: 'Pro', claude_team: 'Team', claude_enterprise: 'Enterprise' }[oa.organizationType] || '';
+    // 邮箱打码：截图发内容时不暴露完整账号
+    const email = (oa.emailAddress || '').replace(/^(.{4}).*(@.*)$/, '$1***$2');
+    if (email || plan) who.push(paint('dim', [email, plan].filter(Boolean).join(' ')));
   }
+  if (who.length) l2.push(who.join(paint('dim', ' · ')));
+  const work = [];
+  if (inp.cost?.total_duration_ms) work.push(fmtDur(inp.cost.total_duration_ms));
+  const added = inp.cost?.total_lines_added || 0, removed = inp.cost?.total_lines_removed || 0;
+  if (added || removed) work.push(`+${added} -${removed} 行`);
+  if (work.length) l2.push(paint('dim', work.join(' · ')));
+  const cfg = countConfig(cwd, projectDir);
+  l2.push(paint('dim', `${cfg.md} CLAUDE.md · ${cfg.mcp} MCPs · ${cfg.hooks} 钩子`));
+  // 工具统计（按次数降序，最多 5 个）
+  const tools = Object.entries(st.tools).sort((a, b) => b[1].ok + b[1].err - a[1].ok - a[1].err).slice(0, 5);
+  if (tools.length) {
+    l2.push(tools.map(([n, t]) => paint('dim', `${n} ${t.ok}`) + (t.err ? paint('red', ` ✗${t.err}`) : '')).join(paint('dim', ' · ')));
+  }
+  lines.push(l2.join(sep));
 
   // 运行中的工具：长下载/安装在这里能看到已等多久
   const now = Date.now();

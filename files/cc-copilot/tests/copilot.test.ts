@@ -6,11 +6,18 @@ const HISTORY = [
   { role: 'assistant', text: '好的，先确认专业方向。', toolUses: [] },
 ]
 
+// 这个文件验证的是不带招式时的行为：招式库目录读不到，增强和以前一样。带招式的用例在 playbooks.test.ts
+const noLibrary = (on: any) => {
+  on('env.get', () => ({ value: undefined }))
+  on('fs.list', () => ({ deny: 'ENOENT' }))
+}
+
 test('增强：带上最近对话和所选风格，草稿被改写、可撤销', async ($, on) => {
   const fills: string[] = []
   const asked: { system?: string; prompt: string }[] = []
   let draft = '帮我写个文案'
   mock.store(on)
+  noLibrary(on)
   on('prompt.read', () => ({ value: { text: draft, cursor: draft.length } }))
   on('session.messages', () => ({ value: HISTORY }) as any)
   on('model.complete', (_$, e) => {
@@ -55,6 +62,7 @@ test('增强：带上这几轮读写的文件、跑过的命令和项目规则�
   const asked: { system?: string; prompt: string }[] = []
   const draft = '把刚才那个文件里的按钮改成和设计稿一致，然后把测试跑一遍确认没坏'
   mock.store(on)
+  noLibrary(on)
   on('prompt.read', () => ({ value: { text: draft, cursor: draft.length } }))
   on('session.messages', () => ({
     value: [
@@ -99,6 +107,7 @@ test('增强：带上这几轮读写的文件、跑过的命令和项目规则�
 test('增强：没有项目规则文件时照常工作，短草稿按精简处理', async ($, on) => {
   const asked: { system?: string; prompt: string }[] = []
   mock.store(on)
+  noLibrary(on)
   on('prompt.read', () => ({ value: { text: '帮我写个文案', cursor: 6 } }))
   on('session.messages', () => ({ value: [] }) as any)
   on('fs.read', () => ({ deny: 'ENOENT' }) as any)
@@ -120,6 +129,7 @@ test('增强：没有项目规则文件时照常工作，短草稿按精简处�
 test('草稿为空时不调用模型', async ($, on) => {
   let called = false
   mock.store(on)
+  noLibrary(on)
   on('prompt.read', () => ({ value: { text: '  ', cursor: 0 } }))
   on('model.complete', () => {
     called = true
@@ -134,6 +144,7 @@ test('草稿为空时不调用模型', async ($, on) => {
 test('关掉建议后，轮次结束不再调用模型', async ($, on) => {
   let calls = 0
   mock.store(on, { prefs: { style: 'structured', suggest: false } })
+  noLibrary(on)
   on('model.complete', () => {
     calls += 1
     return { value: { isAnswered: true, text: '继续', usage: { inputTokens: 1, outputTokens: 1 } } } as any
@@ -151,6 +162,7 @@ test('关掉建议后，轮次结束不再调用模型', async ($, on) => {
 test('建议开着时，轮次结束调用一次小模型并给出建议', async ($, on) => {
   let calls = 0
   mock.store(on, { prefs: { style: 'structured', suggest: true } })
+  noLibrary(on)
   on('model.complete', () => {
     calls += 1
     return { value: { isAnswered: true, text: '继续', usage: { inputTokens: 1, outputTokens: 1 } } } as any
@@ -170,6 +182,7 @@ test('增强超时：说明原因，不写输入框，按钮恢复', async ($, o
   const fills: string[] = []
   let timeoutMs: unknown
   mock.store(on)
+  noLibrary(on)
   on('prompt.read', () => ({ value: { text: '把这段改成英文', cursor: 7 } }))
   on('session.messages', () => ({ value: [] }) as any)
   on('fs.read', () => ({ deny: 'ENOENT' }) as any)
@@ -195,6 +208,7 @@ test('增强超时：说明原因，不写输入框，按钮恢复', async ($, o
 test('增强中可取消：模型晚到的结果不落地，原稿不动', async ($, on) => {
   const fills: string[] = []
   mock.store(on)
+  noLibrary(on)
   const clock = mock.clock(on)
   on('prompt.read', () => ({ value: { text: '把这段改成英文', cursor: 7 } }))
   on('session.messages', () => ({ value: [] }) as any)
@@ -233,6 +247,7 @@ test('++ 触发的增强失败后，空输入框里放回原稿；增强中再 +
   const toasts: string[] = []
   let calls = 0
   mock.store(on)
+  noLibrary(on)
   const clock = mock.clock(on)
   // ++ 把提交拦下后输入框是空的
   on('prompt.read', () => ({ value: { text: '', cursor: 0 } }))

@@ -44,6 +44,7 @@ const T = {
   settings: path.join(CLAUDE, 'settings.json'),
   claudeMd: path.join(CLAUDE, 'CLAUDE.md'),
   skill: path.join(CLAUDE, 'skills', 'cc-workbench'),
+  playbooks: path.join(CLAUDE, 'cc-playbooks'), // 用户自己攒的招式；卸载、重装都不动里面的文件
 };
 const MD_START = '<!-- cc-workbench:start -->';
 const MD_END = '<!-- cc-workbench:end -->';
@@ -122,6 +123,10 @@ function install(args) {
   fs.mkdirSync(T.mods, { recursive: true });
   fs.cpSync(path.join(SRC, PLUGIN), T.mod, { recursive: true });
   log('  ✓ 状态栏、环境清单脚本、提示词助手插件');
+  // 自己攒的招式放插件目录外面：上面每次重装都会清空插件目录
+  fs.mkdirSync(T.playbooks, { recursive: true });
+  const guide = path.join(T.playbooks, '_说明.md');
+  if (!fs.existsSync(guide)) fs.copyFileSync(path.join(SRC, 'playbooks-guide.md'), guide);
 
   // 2. settings.json：只增改本工具的几项，其他配置原样保留
   const s = readSettings();
@@ -172,7 +177,7 @@ function install(args) {
   // 5. 自检：用假输入跑一遍状态栏，并生成环境清单
   const sample = JSON.stringify({ model: { display_name: 'Claude' }, effort: { level: 'medium' }, cwd: HOME, workspace: { current_dir: HOME, project_dir: HOME }, rate_limits: { five_hour: { used_percentage: 12 }, seven_day: { used_percentage: 3 } } });
   const r = spawnSync(process.execPath, [T.statusline], { input: sample, encoding: 'utf8' });
-  if (r.status !== 0 || !r.stdout.includes('5小时')) throw new Error(`状态栏自检失败：${r.stderr || r.stdout}`);
+  if (r.status !== 0 || !r.stdout.includes('上下文')) throw new Error(`状态栏自检失败：${r.stderr || r.stdout}`);
   log('  ✓ 状态栏自检通过');
   const inv = spawnSync(process.execPath, [T.inventory, '--refresh'], { encoding: 'utf8', timeout: 60000 });
   log(inv.status === 0 ? '  ✓ 环境清单已生成' : `  ! 环境清单生成失败（不影响其他功能）：${inv.stderr}`);
@@ -217,8 +222,8 @@ function uninstall() {
       fs.writeFileSync(T.claudeMd, next);
     }
   }
-  // 技能目录本身不删：可能是链接或用户想保留，再装还能用
-  log('完成。技能目录保留在原处，需要彻底删除可手动移除。');
+  // 技能目录本身不删：可能是链接或用户想保留，再装还能用。自己攒的招式是用户的东西，也不删
+  log(`完成。技能目录和自己攒的招式（${T.playbooks}）保留在原处，需要彻底删除可手动移除。`);
 }
 
 const HELP = `Claude Code 工作台 v${VERSION}

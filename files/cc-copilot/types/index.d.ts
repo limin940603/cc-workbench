@@ -8,6 +8,20 @@ export type Prefs = {
   suggest: boolean
   /** 增强和建议是否先判断任务所属领域，按该领域行家的标准来写 */
   expert: boolean
+  /** 增强时是否自动从招式库里挑对得上的招式融进去 */
+  playbook: boolean
+}
+
+/** 一条招式：攒下来的一段好提示词 */
+export type Playbook = {
+  name: string
+  /** 什么情况下用；自动匹配和"下一步"提醒都看它 */
+  when: string
+  /** ++招式名 时也认的别的叫法 */
+  aliases: string[]
+  body: string
+  /** 用户自己攒的（否则是插件自带的） */
+  isOwn: boolean
 }
 
 /** 一个子代理的工作记录：派了什么、做到哪、回报了什么 */
@@ -37,6 +51,10 @@ declare module 'claude-code' {
       note: string | null
       prefs: Prefs
       agents: AgentTrack[]
+      /** 上次读到的招式库，自己攒的在前 */
+      playbooks: Playbook[]
+      /** 招式库目录里格式不对、没读进来的文件名 */
+      skipped: string[]
       /** 设置行是否展开；默认收起，栏里只留「增强」 */
       isOpen: boolean
     }

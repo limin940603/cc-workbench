@@ -56,8 +56,8 @@ function render(input) {
   return result.text.replace(/\x1b\[[0-9;]*m/g, '');
 }
 test('状态栏主路径：假输入渲染模型和额度', () => {
-  const text = render(JSON.stringify({ model: { display_name: '合成模型' }, rate_limits: { five_hour: { used_percentage: 42 } } }));
-  assert.match(text, /合成模型/); assert.match(text, /5小时.*42%/); assert.match(text, /合成工作台/);
+  const text = render(JSON.stringify({ model: { display_name: '合成模型' }, rate_limits: { five_hour: { used_percentage: 92 }, seven_day: { used_percentage: 42 } } }));
+  assert.match(text, /合成模型/); assert.match(text, /5小时.*92%/); assert.match(text, /本周.*42%/); assert.match(text, /合成工作台/);
 });
 test('状态栏失败路径：损坏输入安全显示默认状态', () => {
   const text = render('{broken'); assert.match(text, /Claude/); assert.match(text, /上下文.*0%/);
@@ -65,7 +65,7 @@ test('状态栏失败路径：损坏输入安全显示默认状态', () => {
 
 function install(home, args = []) {
   return script('install.js', { fs, os: { homedir() { throw new Error('禁止真实HOME'); } }, path,
-    child_process: { spawnSync(_cmd, childArgs) { return { status: 0, stdout: childArgs?.[0]?.endsWith('statusline.js') ? '5小时' : '合成环境清单', stderr: '' }; } },
+    child_process: { spawnSync(_cmd, childArgs) { return { status: 0, stdout: childArgs?.[0]?.endsWith('statusline.js') ? '上下文' : '合成环境清单', stderr: '' }; } },
   }, { env: { CC_WORKBENCH_HOME: home, CC_WORKBENCH_SKIP_CLAUDE_CHECK: '1' }, argv: ['node', 'install.js', ...args] });
 }
 function homeFor(t) {

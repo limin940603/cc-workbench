@@ -99,15 +99,50 @@ test('settings.json 损坏时拒绝安装，不覆盖', () => {
   assert.equal(fs.readFileSync(path.join(home, '.claude', 'settings.json'), 'utf8'), '{ broken');
 });
 
-test('状态栏：标题可改、账号可隐藏、长会话名按显示宽度截断', () => {
+test('状态栏：标题设了才显示、账号默认不显示、长会话名按显示宽度截断', () => {
   const statusline = path.join(__dirname, '..', 'files', 'statusline.js');
   const input = JSON.stringify({ model: { display_name: 'Opus' }, session_name: '这是一个非常非常非常非常长的中文会话名称用来测试截断', cwd: os.tmpdir() });
   const strip = (s) => s.replace(/\x1b\[[0-9;]*m/g, '');
-  const a = strip(spawnSync(process.execPath, [statusline], { input, encoding: 'utf8', env: { ...process.env, CC_STATUS_TITLE: '我的台子' } }).stdout);
+  const clean = { ...process.env };
+  for (const k of ['CC_STATUS_TITLE', 'CC_STATUS_SHOW_ACCOUNT', 'CC_STATUS_SHOW_5H']) delete clean[k];
+  const a = strip(spawnSync(process.execPath, [statusline], { input, encoding: 'utf8', env: { ...clean, CC_STATUS_TITLE: '我的台子' } }).stdout);
   assert.match(a, /我的台子/);
   assert.match(a, /…/);
-  const b = strip(spawnSync(process.execPath, [statusline], { input, encoding: 'utf8', env: { ...process.env, CC_STATUS_HIDE_ACCOUNT: '1' } }).stdout);
+  const b = strip(spawnSync(process.execPath, [statusline], { input, encoding: 'utf8', env: clean }).stdout);
   assert.doesNotMatch(b, /@/);
+  assert.doesNotMatch(b, /Claude Code/);
+});
+
+test('状态栏：平时两行；分支、改动行数在；5 小时额度快用完才出现', () => {
+  const statusline = path.join(__dirname, '..', 'files', 'statusline.js');
+  const strip = (s) => s.replace(/\x1b\[[0-9;]*m/g, '');
+  const clean = { ...process.env };
+  for (const k of ['CC_STATUS_TITLE', 'CC_STATUS_SHOW_ACCOUNT', 'CC_STATUS_SHOW_5H']) delete clean[k];
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ccwb-sl2-'));
+  fs.mkdirSync(path.join(dir, '.git'));
+  fs.writeFileSync(path.join(dir, '.git', 'HEAD'), 'ref: refs/heads/feat/招式库\n');
+  const render = (fiveHour, env = clean) => {
+    const input = JSON.stringify({
+      model: { display_name: 'Opus' }, cwd: dir, workspace: { project_dir: dir },
+      cost: { total_duration_ms: 65000, total_lines_added: 12, total_lines_removed: 3 },
+      context_window: { used_percentage: 42 },
+      rate_limits: { five_hour: { used_percentage: fiveHour }, seven_day: { used_percentage: 34 } },
+    });
+    return strip(spawnSync(process.execPath, [statusline], { input, encoding: 'utf8', env }).stdout).split('\n');
+  };
+  const calm = render(12);
+  assert.equal(calm.length, 2);
+  assert.match(calm[0], /^Opus │ .+ · feat\/招式库 │ 上下文 .+42% │ 本周 .+34%$/);
+  assert.doesNotMatch(calm[0], /5小时/);
+  assert.match(calm[1], /^1m 5s · \+12 -3 行 │ \d+ CLAUDE\.md · \d+ MCPs · \d+ 钩子$/);
+  assert.match(render(85)[0], /上下文 .+ │ 5小时 .+85% │ 本周/);
+  assert.match(render(12, { ...clean, CC_STATUS_SHOW_5H: '1' })[0], /5小时 .+12%/);
+  // 游离状态显示短提交号；不是仓库就不显示分支
+  fs.writeFileSync(path.join(dir, '.git', 'HEAD'), '0123456789abcdef0123456789abcdef01234567\n');
+  assert.match(render(12)[0], / · 0123456 │/);
+  fs.rmSync(path.join(dir, '.git'), { recursive: true });
+  assert.match(render(12)[0], new RegExp(`^Opus │ ${path.basename(dir)} │ 上下文`));
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('状态栏：实际回答的模型和会话默认不同时，显示实际模型（以转录为准）', () => {
