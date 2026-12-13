@@ -861,7 +861,10 @@ function pathsOf(answer: string, home: string) {
     // 链接脚本的输出：file:///…  名字。"所在文件夹"那几行是给人点开目录用的，不算产出
     const link = /^\s*(?:[-*]\s+)?(file:\/\/\S+)\s{2,}(.+)$/.exec(line)
     if (link) {
-      if (!/所在文件夹/.test(link[2]!)) add(link[1]!, link[2]!.trim())
+      const name = unmark(link[2]!)
+      // 链接后面跟的是完整路径（一行写全的写法）就用路径，跟的是名字就用链接、名字当按钮上的字
+      if (/^(?:~?\/|[A-Za-z]:[\\/])/.test(name)) add(name)
+      else if (!/所在文件夹/.test(name)) add(link[1]!, name)
       continue
     }
     if (fenced) {

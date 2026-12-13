@@ -286,6 +286,8 @@ test('收工卡：一行写完的、带括号说明的小标题、清单里的�
   expect((await card('产出物\n\nfile:///home/u/.claude/o/aaa111.md  out.md\nfile:///home/u/.claude/o/bbb222.md  other.md\n\n完整路径：\n- `/home/u/proj/out.md`')).files).toEqual(['out.md', 'other.md'])
   await ui.press({ key: 'file-1' })
   expect(w.ran.at(-1)).toEqual(['open', '-R', '/home/u/proj/other.md'])
+  // 一行写全的：短链接后面直接跟完整路径
+  expect((await card('## 产出物\nfile:///home/u/.claude/o/aaa111.md  /home/u/proj/out.md\nfile:///home/u/.claude/o/d19b37  📂 所在文件夹：proj')).files).toEqual(['out.md'])
   await ui.unmount()
 })
 
