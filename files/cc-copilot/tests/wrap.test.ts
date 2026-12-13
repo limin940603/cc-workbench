@@ -46,6 +46,7 @@ function world(on: any, over: Partial<World> = {}) {
       '/home/u/proj/files/cc-copilot/hooks/register.tsx': 'file',
       '/home/u/proj/tests/hooks/register.tsx': 'file',
       '/home/u/proj/评审': 'dir',
+      '/home/u/proj/dist/Demo.app': 'dir',
       '/home/u/proj/src/new.ts': 'file',
       '/usr/bin/open': 'file',
     },
@@ -115,15 +116,29 @@ test('收工卡：回复里"等你定"的几条和产出物里的文件做成按
   // 窗口窄、一行放不下三条：改成一条一行，话不截断
   const narrow = await $.ui.mount({ plugin: 'cc-copilot', surface: 'terminal', component: 'AbovePrompt', props: { ...BAND.props, bodyColumns: 80 } } as any)
   expect(await labels(narrow, /^ask-/)).toEqual(['1 试用满意后要不要 push 并发 0.5.0', '2 共用技能库还是 0.3.1，要不要同步', '3 要不要加"点名后直接发"的写法？'])
-  // 文件一排放不下的收成 +N
+  // 文件一排放不下的收成 +N；点 +N 全摊开（哪个文件都点得到），再点收起
   expect(await labels(narrow, /^file-/)).toEqual(['statusline.js', 'hooks/register.tsx', '评审/'])
-  expect(await narrow.find({ type: 'Text', text: '+2' })).toBeDefined()
+  expect(await labels(narrow, /^files-more$/)).toEqual(['+2'])
+  await narrow.press({ key: 'files-more' })
+  expect(await labels(narrow, /^file-/)).toEqual(['statusline.js', 'hooks/register.tsx', '评审/', 'hooks/register.tsx', 'new.ts'])
+  expect(await labels(narrow, /^files-more$/)).toEqual(['收起'])
+  await narrow.press({ key: 'file-4' })
+  expect(w.ran.at(-1)).toEqual(['open', '-R', '/home/u/proj/src/new.ts'])
+  await narrow.press({ key: 'files-more' })
+  expect(await labels(narrow, /^files-more$/)).toEqual(['+2'])
   await narrow.unmount()
 
   // 新一轮开始，卡片收掉
   await $.turn.start({ text: '第 1 件：发', turnId: 't2' } as any)
   await ui.redraw()
   expect(await labels(ui, /^(ask|file)-/)).toEqual([])
+
+  // 应用包也是文件夹，但打开它等于启动它：只在访达里选中
+  await $.turn.complete(done('打好包了。\n\n## 产出物\n- `/home/u/proj/dist/Demo.app`'))
+  await ui.redraw()
+  expect(await labels(ui, /^file-/)).toEqual(['Demo.app/'])
+  await ui.press({ key: 'file-0' })
+  expect(w.ran.at(-1)).toEqual(['open', '-R', '/home/u/proj/dist/Demo.app'])
   await ui.unmount()
 })
 

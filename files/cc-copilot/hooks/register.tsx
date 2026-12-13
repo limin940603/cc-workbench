@@ -850,10 +850,12 @@ async function answerAsk($: EngineInterface, ask: string) {
 // 点了某个文件：在访达（资源管理器）里选中它；文件夹直接打开
 async function reveal($: EngineInterface, file: WrapFile) {
   const isWindows = (await $.env.get('OS')) === 'Windows_NT'
+  // 名字带扩展名的文件夹可能是应用包（Foo.app），open 它等于启动它。路径是从回复里取的，只选中、不打开
+  const canEnter = file.isDir && !/\.[A-Za-z0-9]+$/.test(baseName(file.path))
   const argv = isWindows
     ? ['explorer.exe', file.isDir ? file.path : `/select,${file.path}`]
     : (await $.fs.exists('/usr/bin/open').catch(() => false))
-      ? file.isDir ? ['open', file.path] : ['open', '-R', file.path]
+      ? canEnter ? ['open', file.path] : ['open', '-R', file.path]
       : ['xdg-open', file.isDir ? file.path : file.path.replace(/\/[^/]*$/, '') || '/']
   try {
     const r = await $.process.run(argv, { timeoutMs: 8000 })
@@ -1229,6 +1231,17 @@ export const register: Register = on => {
     const asksInRow = fitCount(askLabels, room) === askLabels.length
     const fileLabels = card?.files.map(f => clipW(f.label, 28)) ?? []
     const shownFiles = fitCount(fileLabels, room - (card?.hasDiff ? 12 : 0) - 5)
+    // 点了 +N：文件按宽度排成几行，一个都不藏
+    const fileRows: number[][] = []
+    if (card?.isAllFiles) {
+      let from = 0
+      while (from < fileLabels.length) {
+        const n = Math.max(1, fitCount(fileLabels.slice(from), room))
+        fileRows.push(fileLabels.slice(from, from + n).map((_, k) => from + k))
+        from += n
+      }
+    }
+    const toggleFiles = () => update($, wrap, w => (w ? { ...w, isAllFiles: !w.isAllFiles } : w))
     const wrapRows = card ? (
       <Box flexDirection="column">
         {card.asks.length && asksInRow ? (
@@ -1247,13 +1260,25 @@ export const register: Register = on => {
               </Box>
             ))
           : null}
+        {fileRows.map((row, r) => (
+          <Box gap={1}>
+            <Text dimColor>{r === 0 ? '文件  ' : '      '}</Text>
+            {row.map(i => (
+              <Button key={`file-${i}`} label={fileLabels[i]!} dimColor onPress={() => reveal($, card.files[i]!)} />
+            ))}
+          </Box>
+        ))}
         {card.files.length || card.hasDiff ? (
           <Box gap={1}>
-            <Text dimColor>文件  </Text>
-            {card.files.slice(0, shownFiles).map((f, i) => (
-              <Button key={`file-${i}`} label={fileLabels[i]!} dimColor onPress={() => reveal($, f)} />
-            ))}
-            {card.files.length > shownFiles ? <Text dimColor>+{card.files.length - shownFiles}</Text> : null}
+            <Text dimColor>{fileRows.length ? '      ' : '文件  '}</Text>
+            {fileRows.length
+              ? null
+              : card.files.slice(0, shownFiles).map((f, i) => <Button key={`file-${i}`} label={fileLabels[i]!} dimColor onPress={() => reveal($, f)} />)}
+            {fileRows.length ? (
+              <Button key="files-more" label="收起" dimColor onPress={toggleFiles} />
+            ) : card.files.length > shownFiles ? (
+              <Button key="files-more" label={`+${card.files.length - shownFiles}`} hotkey="f" dimColor onPress={toggleFiles} />
+            ) : null}
             {card.hasDiff ? <Button key="diff" label="看改动" hotkey="d" onPress={() => showDiff($)} /> : null}
           </Box>
         ) : null}

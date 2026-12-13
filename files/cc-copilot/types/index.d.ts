@@ -62,6 +62,8 @@ export type Wrap = {
   files: WrapFile[]
   /** 能不能用图形窗口看这一轮的改动（在 cmux 里才行） */
   hasDiff: boolean
+  /** 一排放不下时，点了 +N 把文件全摊开 */
+  isAllFiles?: boolean
 }
 
 declare module 'claude-code' {
