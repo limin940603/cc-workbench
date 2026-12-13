@@ -552,3 +552,27 @@ test('增强还在跑时去招式库选招：不接新活，收起来的草稿�
   await pane.unmount()
   await band.unmount()
 })
+
+test('招式库面板「存成新招式」：把草稿包成一句请求放回输入框，交给主对话去存；可撤销', async ($, on) => {
+  mock.store(on)
+  library(on)
+  const box = composer(on, '像一位凌晨 3 点会被叫醒的工程师那样审查这段代码')
+  on('ui.close', () => ({ value: undefined }) as any)
+  on('ui.toast', () => ({ value: undefined }) as any)
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' } as any)
+  await pane.press({ key: 'save' })
+  expect(box.draft).toBe('把下面这段提示词存进招式库：\n\n像一位凌晨 3 点会被叫醒的工程师那样审查这段代码')
+  await pane.unmount()
+  const band = await $.ui.mount({ plugin: 'cc-copilot', surface: 'terminal', ...BAND } as any)
+  await band.press({ key: 'undo' })
+  expect(box.draft).toBe('像一位凌晨 3 点会被叫醒的工程师那样审查这段代码')
+  await band.unmount()
+
+  // 输入框是空的：不动输入框
+  box.draft = ''
+  const before = box.fills.length
+  const again = await $.ui.mount({ ...PANE, surface: 'terminal' } as any)
+  await again.press({ key: 'save' })
+  expect(box.fills.length).toBe(before)
+  await again.unmount()
+})

@@ -624,6 +624,31 @@ async function usePlaybook($: EngineInterface, pb: Playbook) {
   if (!taken && held && !(await $.prompt.read()).text.trim()) await $.prompt.fill({ text: held, mode: 'replace' })
 }
 
+// 面板里点「存成新招式」：不另做一套存法，把草稿包成一句请求放回输入框，回车后由主对话里的 Claude 起名、写"何时用"、查重名再存
+async function savePlaybook($: EngineInterface) {
+  if ((await read($, busy)) === 'enhancing') {
+    $.ui.toast('正在增强，等它完成或点取消')
+    return
+  }
+  const draft = parked ?? (await draftNow($))
+  if (!draft) {
+    $.ui.toast('先把要存的提示词放进输入框，再点这里')
+    return
+  }
+  parked = null
+  await $.ui.close({ id: PLAYBOOK_PANE })
+  const filled = await $.prompt.fill({ text: `把下面这段提示词存进招式库：\n\n${draft}`, mode: 'replace' })
+  if (!filled.isFilled) {
+    // 没放成：把草稿还回去
+    if (!(await $.prompt.read()).text.trim()) await $.prompt.fill({ text: draft, mode: 'replace' })
+    await update($, note, () => '输入框暂时不可写，稍后再试')
+    return
+  }
+  await update($, undo, () => draft)
+  await update($, note, () => '回车后 Claude 会帮你起名、写"何时用"并存进招式库；不存了按撤销')
+  pin($, '✨ 回车后由 Claude 存进招式库 · 不存了按 ctrl+x u 换回原稿')
+}
+
 // 返回这一招有没有用上
 async function applyPlaybook($: EngineInterface, pb: Playbook, draft: string): Promise<boolean> {
   if (draft && !isWhole(pb)) return enhance($, draft, { forced: pb })
@@ -1028,7 +1053,10 @@ export const register: Register = on => {
             {row(p, i)}
           </Box>
         ))}
-        <Text dimColor>存新招式：对 Claude 说"把这条存进招式库"，或在 ~/{OWN_DIR}/ 里放一个 .md（开头写 名称、何时用，后面是正文）。</Text>
+        <Button key="save" hotkey="0" plain onPress={() => savePlaybook($)}>
+          <Text color="cyan">+ 把输入框里的草稿存成新招式</Text>
+        </Button>
+        <Text dimColor>看到好提示词（原文、截图、文章都行），也可以直接对 Claude 说"把这条存进招式库"。文件在 ~/{OWN_DIR}/。</Text>
         {bad.length ? <Text color="yellow">没读进来：{bad.join('；')}</Text> : null}
       </Box>
     )
