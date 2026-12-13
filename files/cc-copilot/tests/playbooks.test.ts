@@ -30,6 +30,8 @@ const OWN: Record<string, string> = {
   '_停用.md': card('旧方案', '任何时候', '停用占位_不应进请求'),
   // 名字里带空格
   'AI 产品.md': card('AI 产品', '评估一个 AI 产品点子', '从用户、付费、交付三方面评估【点子】。'),
+  // 名字里带空格，还以标点结尾
+  '客户 方案！.md': card('客户 方案！', '给客户写方案', '面向【客户】写方案。'),
 }
 
 // 假的招式库：自带的在插件目录 playbooks/，自己攒的在主目录 .claude/cc-playbooks/
@@ -200,6 +202,12 @@ test('++招式名 点名用一招：名字不用打全；对不上任何招式�
   expect((spaced as any).drop).toContain('招式「AI 产品」')
   await new Promise(r => setTimeout(r, 0))
   expect(asked[1]?.prompt.endsWith('草稿：\n做个帮人写周报的小工具')).toBe(true)
+
+  // 名字本身以标点结尾的招式也认，不会漏成直接发送
+  box.draft = ''
+  const punct = await $.prompt.submit({ text: '改标题 ++客户 方案！', origin: { kind: 'composer' } } as any)
+  expect((punct as any).drop).toContain('招式「客户 方案！」')
+  await new Promise(r => setTimeout(r, 0))
 })
 
 test('++招式名 对得上好几招时拦下来让用户挑；整段用的招式、没写草稿的点名，把正文放进输入框', async ($, on) => {
@@ -293,10 +301,10 @@ test('增强还在跑时用户自己改了输入框：不覆盖他新打的字�
 
 test('模型把正文写到了标记行上：整段保留，不吞正文；【待补充】没填就回车会先拦一次', async ($, on) => {
   mock.store(on)
-  mock.clock(on)
+  const clock = mock.clock(on)
   library(on)
   const box = composer(on, '')
-  const replies = ['招式：无。标题改红\n其余不动', '招式：根因排查\n\n排查【待补充：哪个页面】的按钮']
+  const replies = ['招式：无。标题改红\n其余不动', '招式：无，先别发布\n只写草稿', '招式：根因排查\n\n排查【待补充：哪个页面】的按钮']
   on('session.messages', () => ({ value: [] }) as any)
   on('model.complete', () => ({ value: { isAnswered: true, text: replies.shift(), usage: { inputTokens: 1, outputTokens: 1 } } }) as any)
   on('prompt.submit', (_$, e) => ({ text: e.text }) as any)
@@ -305,6 +313,12 @@ test('模型把正文写到了标记行上：整段保留，不吞正文；【�
   await new Promise(r => setTimeout(r, 0))
   expect(box.fills.at(-1)).toBe('招式：无。标题改红\n其余不动')
 
+  // "无"后面跟着的短句是用户的限制条件，不是编出来的招式名
+  box.draft = ''
+  await $.prompt.submit({ text: '写个发布说明 ++', origin: { kind: 'composer' } } as any)
+  await new Promise(r => setTimeout(r, 0))
+  expect(box.fills.at(-1)).toBe('招式：无，先别发布\n只写草稿')
+
   box.draft = ''
   await $.prompt.submit({ text: '按钮点了没反应 ++', origin: { kind: 'composer' } } as any)
   await new Promise(r => setTimeout(r, 0))
@@ -312,6 +326,12 @@ test('模型把正文写到了标记行上：整段保留，不吞正文；【�
   expect(box.fills.at(-1)).toBe(gap)
   const first = await $.prompt.submit({ text: gap, origin: { kind: 'composer' } } as any)
   expect((first as any).drop).toContain('【待补充】没填')
+  // 被拦之后用户马上接着打字：等引擎放回文字的那一下过去后，不拿旧内容盖掉他新打的字
+  const before = box.fills.length
+  box.draft = '排查登录页的按钮'
+  await clock.advance(200)
+  expect(box.fills.length).toBe(before)
+  expect(box.draft).toBe('排查登录页的按钮')
   // 同样的内容再回车：照发
   const second = await $.prompt.submit({ text: gap, origin: { kind: 'composer' } } as any)
   expect((second as any).drop).toBeUndefined()
@@ -446,6 +466,7 @@ test('结果钉在输入框下面；末尾加 -- 回车换回原稿，之后 -- 
   expect((undone as any).drop).toContain('已换回')
   // 等引擎把被拦的文字放回输入框之后才换成原稿
   expect(box.fills.at(-1)).toBe('排查登录页点击无反应')
+  box.draft = '排查登录页点击无反应 --'
   await clock.advance(200)
   expect(box.fills.at(-1)).toBe('登录页点了没反应')
   expect(pins.at(-1)).toBeUndefined()
@@ -489,4 +510,45 @@ test('草稿末尾 ++? 回车：当场打开招式库，草稿先收起来让面
   expect(asked[0]?.prompt.endsWith('草稿：\n登录页点了没反应')).toBe(true)
   expect(box.fills.at(-1)).toBe('排查登录页点击无反应')
   await ui.unmount()
+})
+
+test('系统提示词里多一节：告诉主对话招式库在哪、怎么存', async ($, on) => {
+  on('prompt.compose', () => ({ sections: [{ id: 'core', text: '原有内容', scope: 'shared' }] }) as any)
+  const r = await ($.prompt as any).compose({ model: 'claude-x', promptModel: 'claude-x', surfaces: ['terminal'], tools: [], outputStyle: null, traits: [] })
+  const mine = (r.sections as { id: string; text: string; scope: string }[]).at(-1)
+  expect(r.sections.length).toBe(2)
+  expect(mine?.id).toBe('cc-copilot:playbooks')
+  expect(mine?.scope).toBe('session')
+  expect(mine?.text).toContain('~/.claude/cc-playbooks/')
+  expect(mine?.text).toContain('_说明.md')
+})
+
+test('增强还在跑时去招式库选招：不接新活，收起来的草稿不丢', async ($, on) => {
+  mock.store(on)
+  library(on)
+  const box = composer(on, '改标题')
+  let answer: (v: unknown) => void = () => {}
+  let closed = 0
+  on('session.messages', () => ({ value: [] }) as any)
+  on('ui.toast', () => ({ value: undefined }) as any)
+  on('ui.close', () => {
+    closed += 1
+    return { value: undefined } as any
+  })
+  on('model.complete', () => new Promise(r => (answer = r)) as any)
+  const band = await $.ui.mount({ plugin: 'cc-copilot', surface: 'terminal', ...BAND } as any)
+  await band.redraw()
+  const job = band.press({ key: 'enhance' })
+  await new Promise(r => setTimeout(r, 0))
+  // 这时在面板里点一招：被拒绝，面板不关，输入框和草稿都不动
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' } as any)
+  await pane.press({ key: 'pick-根因排查' })
+  expect(closed).toBe(0)
+  expect(box.fills).toEqual([])
+  expect(box.draft).toBe('改标题')
+  answer({ value: { isAnswered: true, text: '招式：无\n\n把标题改得更醒目', usage: { inputTokens: 1, outputTokens: 1 } } })
+  await job
+  expect(box.draft).toBe('把标题改得更醒目')
+  await pane.unmount()
+  await band.unmount()
 })

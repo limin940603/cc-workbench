@@ -297,17 +297,21 @@ function findPlaybook(list: readonly Playbook[], word: string): { hit: Playbook 
 
 // 草稿末尾有没有点名招式。先按全名找（名字里可以有空格、可以很长），再按 ++词 找
 function parseNamed(text: string, list: readonly Playbook[]) {
-  // 名字后面顺手打的句号、逗号不算名字的一部分
-  const t = text.trimEnd().replace(/[。.，,！!；;]+$/, '')
-  const lower = t.toLowerCase()
-  for (const p of [...list].sort((a, b) => b.name.length - a.name.length)) {
-    const tail = `++${p.name.toLowerCase()}`
-    if (!lower.endsWith(tail)) continue
-    const body = t.slice(0, t.length - tail.length)
-    if (!/[A-Za-z0-9+]$/.test(body)) return { body: body.trim(), word: p.name, hit: p as Playbook | null, many: [] as Playbook[] }
+  const raw = text.trimEnd()
+  // 名字后面顺手打的句号、逗号不算名字的一部分；但名字本身就以标点结尾的招式，要先按原样找一遍
+  const bare = raw.replace(/[。.，,！!；;]+$/, '')
+  const byLength = [...list].sort((a, b) => b.name.length - a.name.length)
+  for (const t of raw === bare ? [raw] : [raw, bare]) {
+    const lower = t.toLowerCase()
+    for (const p of byLength) {
+      const tail = `++${p.name.toLowerCase()}`
+      if (!lower.endsWith(tail)) continue
+      const body = t.slice(0, t.length - tail.length)
+      if (!/[A-Za-z0-9+]$/.test(body)) return { body: body.trim(), word: p.name, hit: p as Playbook | null, many: [] as Playbook[] }
+    }
   }
-  const m = NAMED_MARK.exec(t)
-  return m ? { body: t.slice(0, m.index).trim(), word: m[1]!, ...findPlaybook(list, m[1]!) } : null
+  const m = NAMED_MARK.exec(bare)
+  return m ? { body: bare.slice(0, m.index).trim(), word: m[1]!, ...findPlaybook(list, m[1]!) } : null
 }
 
 const playbookBlock = (p: Playbook) => `### ${p.name}\n何时用：${p.when}\n${p.body}`
@@ -345,11 +349,14 @@ function splitPicked(reply: string, names: readonly string[]) {
   const m = /^(?:选用|使用|所用|用了)?招式[:：]\s*(.*)$/.exec(clean(nl < 0 ? t : t.slice(0, nl)))
   if (!m) return { used: [] as string[], text: raw.trim() }
   const known = (x: string) => names.includes(x) || NONE_WORDS.includes(x)
-  // 像个名字：短、中间没有句读。模型偶尔会编一个库里没有的招式名，这种丢掉就行；带句读的多半是正文
+  // 像个名字：短、中间没有句读
   const nameLike = (x: string) => known(x) || ([...x].length <= 12 && !/[。；;：:！!？?\s]/.test(x))
+  // 模型偶尔会在真招式名旁边编一个库里没有的，这种丢掉就行。但一个真名字都没有时，认不出的词多半是正文
+  // （比如"招式：无，先别发布"），整段保留
+  const marks = (list: string[]) => list.every(known) || (list.some(x => names.includes(x)) && list.every(nameLike))
   // 先只按顿号逗号拆（招式名里可以有空格），不行再连空格一起拆
   let tokens = (m[1] ?? '').split(/[、,，]+/).map(clean).filter(Boolean)
-  if (!tokens.every(nameLike)) {
+  if (!marks(tokens)) {
     tokens = (m[1] ?? '').split(/[、,，\s]+/).map(clean).filter(Boolean)
     if (!tokens.every(known)) return { used: [] as string[], text: raw.trim() }
   }
@@ -381,8 +388,16 @@ const GAP = /【待补充[:：][^】\n]*】/
 const draftNow = async ($: EngineInterface) => (await $.prompt.read()).text.replace(BROWSE_MARK, '').replace(ENHANCE_MARK, '').trim()
 
 // 提交被拦下后，引擎会把被拦的那段文字放回输入框；要动输入框得等它放完，不然会被盖掉。
-// 会话在等的这一下里结束，等待会被掐掉，那不算错；run 自己出的错照常往外抛
-const later = ($: EngineInterface, run: () => unknown) => void $.clock.sleep(UNDO_DELAY_MS).then(run, () => {})
+// 会话在等的这一下里结束，等待会被掐掉，那不算错；run 自己出的错照常往外抛。
+// expect：引擎会放回去的那段文字。等的这一下里用户已经接着打字（输入框不再是它），就不动输入框，不盖他新打的字
+const later = ($: EngineInterface, expect: string, run: () => unknown) =>
+  void $.clock.sleep(UNDO_DELAY_MS).then(
+    async () => {
+      const now = (await $.prompt.read()).text.trim()
+      if (now === '' || now === expect.trim()) await run()
+    },
+    () => {},
+  )
 
 // 结果钉在输入框下面：改写后的提示词一长，助手栏会被输入框挤出屏幕，这一行还在
 const pin = ($: EngineInterface, text: string | null) => $.ui.status(text ?? undefined)
@@ -471,16 +486,17 @@ type EnhanceOpts = {
 }
 
 // draft：已经去掉标记的草稿
-async function enhance($: EngineInterface, draft: string, { from = 'button', forced = null, submitted = draft }: EnhanceOpts = {}) {
+// 返回有没有接下这次活。接下之后才失败或取消的，这里自己会把原稿放回输入框
+async function enhance($: EngineInterface, draft: string, { from = 'button', forced = null, submitted = draft }: EnhanceOpts = {}): Promise<boolean> {
   const text = draft.trim()
   if (!text) {
     $.ui.toast('先在输入框写个草稿，再点增强')
-    return
+    return false
   }
   // 已有一次在跑就不再发第二次，否则「取消」不知道该停哪个，撤销也会存错原稿
   if ((await read($, busy)) === 'enhancing') {
     $.ui.toast('正在增强，等它完成或点取消')
-    return
+    return false
   }
   const stop = new AbortController()
   enhancing = stop
@@ -506,6 +522,7 @@ async function enhance($: EngineInterface, draft: string, { from = 'button', for
     await update($, note, () => why)
     pin($, `✨ ${why}`)
     await restore()
+    return true
   }
   try {
     pin($, forced ? `✨ 正在按招式「${forced.name}」增强…` : '✨ 正在增强…')
@@ -578,12 +595,13 @@ async function enhance($: EngineInterface, draft: string, { from = 'button', for
       await update($, ready, () => picked.text)
       await update($, note, () => `增强稿已备好（${how}）。你中途改了输入框，没有覆盖；点「用增强稿」换上`)
       pin($, '✨ 增强稿已备好，没有覆盖你刚改的内容 · 点助手栏的「用增强稿」换上')
-      return
+      return true
     }
     if (!(await fillSlots($, picked.text)).isFilled) return await giveUp('输入框暂时不可写，稍后再试')
     await update($, undo, () => text)
     await update($, note, () => `已增强（${how}），检查后回车；不满意按撤销`)
     pin($, `✨ 已增强${used.length ? ` · 招式：${used.join('、')}` : ''} · ${GAP.test(picked.text) ? '先把标黄的【待补充】填上再回车' : '回车发送'} · 不满意按 ctrl+x u 换回原稿`)
+    return true
   } finally {
     if (enhancing === stop) enhancing = null
     await update($, busy, () => null)
@@ -592,29 +610,38 @@ async function enhance($: EngineInterface, draft: string, { from = 'button', for
 
 // 面板里点了某一招。有草稿：按这招改写草稿。没草稿，或这招是整段用的：把正文原样放进输入框，自己填【】
 async function usePlaybook($: EngineInterface, pb: Playbook) {
-  // 先取走暂存的草稿再关面板：关面板的钩子看到没有暂存，就不会多放一次
-  const held = parked
-  parked = null
-  await $.ui.close({ id: PLAYBOOK_PANE })
-  return applyPlaybook($, pb, held ?? (await draftNow($)))
-}
-
-async function applyPlaybook($: EngineInterface, pb: Playbook, draft: string) {
-  if (draft && !isWhole(pb)) return enhance($, draft, { forced: pb })
-  // 增强正在往输入框里写的时候，不能再塞一份模板进去
+  // 增强还在跑，这时接不了新活。暂存的草稿不动：关面板时照常放回输入框
   if ((await read($, busy)) === 'enhancing') {
     $.ui.toast('正在增强，等它完成或点取消')
     return
   }
+  // 先取走暂存的草稿再关面板：关面板的钩子看到没有暂存，就不会多放一次
+  const held = parked
+  parked = null
+  await $.ui.close({ id: PLAYBOOK_PANE })
+  const taken = await applyPlaybook($, pb, held ?? (await draftNow($)))
+  // 这一招没用上（输入框不可写之类）：把收起来的草稿放回去，不能让它凭空消失
+  if (!taken && held && !(await $.prompt.read()).text.trim()) await $.prompt.fill({ text: held, mode: 'replace' })
+}
+
+// 返回这一招有没有用上
+async function applyPlaybook($: EngineInterface, pb: Playbook, draft: string): Promise<boolean> {
+  if (draft && !isWhole(pb)) return enhance($, draft, { forced: pb })
+  // 增强正在往输入框里写的时候，不能再塞一份模板进去
+  if ((await read($, busy)) === 'enhancing') {
+    $.ui.toast('正在增强，等它完成或点取消')
+    return false
+  }
   const filled = await fillSlots($, draft ? `${pb.body}\n\n我的情况：${draft}` : pb.body)
   if (!filled.isFilled) {
     await update($, note, () => '输入框暂时不可写，稍后再试')
-    return
+    return false
   }
   await update($, suggestion, () => null)
   await update($, undo, () => draft || null)
   await update($, note, () => `已放入招式「${pb.name}」，把【】换成你的情况后回车${draft ? '；不满意按撤销' : ''}`)
   pin($, `✨ 已放入招式「${pb.name}」 · 把标黄的【】换成你的情况后回车${draft ? ' · ctrl+x u 换回原稿' : ''}`)
+  return true
 }
 
 // 换回增强前的原稿。按钮和末尾 -- 都走这里
@@ -633,6 +660,13 @@ async function shareWidth($: EngineInterface, cols: number) {
   await $.fs.write(`${tmp}/cc-statusline-cols-${await $.session.id()}.json`, JSON.stringify({ cols }))
 }
 
+const SAVE_RULE = {
+  id: 'cc-copilot:playbooks',
+  scope: 'session',
+  text: `# 招式库
+用户说"把这条存进招式库"（或"存成招式""收藏这个提示词"）时：在 ~/${OWN_DIR}/ 新建 <名称>.md，格式照同目录的 _说明.md（开头几行写 名称、何时用、别名、出处，后面是提示词正文，要用户自己填的地方用【】标出）。"何时用"写成"什么情况下该想起这一招"。存之前看有没有重名的；原文里的客户名、密钥、手机号这类内容不要存进去。存完告诉用户：名称、什么时候会用到、点名的写法（草稿末尾打 ++名称）。`,
+} as const
+
 // 输入框里按 ctrl+x e：没在跑就增强当前草稿，在跑就取消
 async function chordEnhance($: EngineInterface) {
   if ((await read($, busy)) === 'enhancing') enhancing?.abort()
@@ -646,8 +680,8 @@ async function chordUndo($: EngineInterface) {
   else $.ui.toast('没有可以撤销的增强')
 }
 
-// afterDrop：从 ++? 回车进来的，要等引擎把被拦的文字放回输入框之后再收草稿
-async function openPlaybooks($: EngineInterface, afterDrop = false) {
+// afterDrop：从 ++? 回车进来时，被拦下的那段文字。要等引擎把它放回输入框之后再收草稿
+async function openPlaybooks($: EngineInterface, afterDrop: string | null = null) {
   // 先开再读库。打开这一下必须在触发它的那次按键或回车的处理里发起：这样才算人要开的，任何宽度都放得下
   // （晚一步再开，引擎会当成插件自作主张，窄窗口不给放）
   const opening = $.ui.open({ id: PLAYBOOK_PANE, title: '招式库', focus: true, closeOnEscape: true })
@@ -655,12 +689,14 @@ async function openPlaybooks($: EngineInterface, afterDrop = false) {
   const opened = await opening
   if (!opened.isPlaced) return opened
   // 输入框里有字时，面板拿不到键盘。把草稿收起来、清空输入框，再要一次键盘；没选就关时由 ui.close 放回去
-  if (afterDrop) later($, () => grabKeyboard($))
+  if (afterDrop !== null) later($, afterDrop, () => grabKeyboard($))
   else void grabKeyboard($)
   return opened
 }
 
 async function grabKeyboard($: EngineInterface) {
+  // 增强正在往输入框里写：不动输入框
+  if ((await read($, busy)) === 'enhancing') return
   if (!(await $.prompt.read()).text.trim()) return
   parked = (await draftNow($)) || null
   await $.prompt.fill({ text: '', mode: 'replace' })
@@ -746,6 +782,12 @@ export const register: Register = on => {
     return {}
   })
 
+  // 让主对话里的 Claude 知道招式库在哪、怎么存：用户看到好提示词（原文、截图、文章都行）说一句"存进招式库"就能存
+  on('prompt.compose', async (_$, e, next) => {
+    const composed = await next(e)
+    return { sections: [...composed.sections, SAVE_RULE] }
+  })
+
   on('command.run', { command: 'playbooks' }, async $ => {
     const opened = await openPlaybooks($)
     return { text: opened.isPlaced ? '招式库已打开。' : '招式库面板暂时放不下，把窗口拉宽一些再试。' }
@@ -771,12 +813,11 @@ export const register: Register = on => {
     if (e.origin?.kind === 'composer') {
       const original = await read($, undo)
       if (original !== null && UNDO_MARK.test(e.text)) {
-        await update($, undo, () => null)
-        later($, () => undoEnhance($, original))
+        later($, e.text, () => undoEnhance($, original))
         return { drop: '已换回增强前的原稿' }
       }
       if (BROWSE_MARK.test(e.text)) {
-        const opened = await openPlaybooks($, true)
+        const opened = await openPlaybooks($, e.text)
         return { drop: opened.isPlaced ? '打开招式库，挑一招用到这段草稿上' : '招式库面板暂时放不下，把窗口拉宽一些再试' }
       }
       if (ENHANCE_MARK.test(e.text) && e.text.replace(ENHANCE_MARK, '').trim()) {
@@ -793,7 +834,7 @@ export const register: Register = on => {
         }
         if (hit) {
           // 没写草稿，或这一招是整段用的：把正文放进输入框
-          later($, () => applyPlaybook($, hit, body))
+          later($, e.text, () => applyPlaybook($, hit, body))
           return { drop: `放入招式「${hit.name}」` }
         }
         // 对得上好几招：明显是想点名，拦下来让他说清楚；一招都对不上的当普通文字，照常发送
@@ -802,7 +843,7 @@ export const register: Register = on => {
       // 增强留下的【待补充】还没填就回车：拦一次提醒，光标放到缺口上；同样的内容再回车就照发
       if (GAP.test(e.text) && e.text !== warned) {
         warned = e.text
-        later($, () => fillSlots($, e.text))
+        later($, e.text, () => fillSlots($, e.text))
         return { drop: '还有【待补充】没填（标黄的地方）。填完再回车；不想填，再按一次回车直接发' }
       }
     }

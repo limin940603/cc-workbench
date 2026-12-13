@@ -99,18 +99,19 @@ test('settings.json 损坏时拒绝安装，不覆盖', () => {
   assert.equal(fs.readFileSync(path.join(home, '.claude', 'settings.json'), 'utf8'), '{ broken');
 });
 
-test('状态栏：标题设了才显示、账号默认不显示、长会话名按显示宽度截断', () => {
+test('状态栏：标题、账号、会话名默认都不显示，设了才显示；长会话名按显示宽度截断', () => {
   const statusline = path.join(__dirname, '..', 'files', 'statusline.js');
   const input = JSON.stringify({ model: { display_name: 'Opus' }, session_name: '这是一个非常非常非常非常长的中文会话名称用来测试截断', cwd: os.tmpdir() });
   const strip = (s) => s.replace(/\x1b\[[0-9;]*m/g, '');
   const clean = { ...process.env };
-  for (const k of ['CC_STATUS_TITLE', 'CC_STATUS_SHOW_ACCOUNT', 'CC_STATUS_SHOW_5H']) delete clean[k];
+  for (const k of ['CC_STATUS_TITLE', 'CC_STATUS_SHOW_ACCOUNT', 'CC_STATUS_SHOW_5H', 'CC_STATUS_SHOW_SESSION']) delete clean[k];
   clean.CC_STATUS_COLUMNS = '160';
-  const a = strip(spawnSync(process.execPath, [statusline], { input, encoding: 'utf8', env: { ...clean, CC_STATUS_TITLE: '我的台子' } }).stdout);
+  const a = strip(spawnSync(process.execPath, [statusline], { input, encoding: 'utf8', env: { ...clean, CC_STATUS_TITLE: '我的台子', CC_STATUS_SHOW_SESSION: '1' } }).stdout);
   assert.match(a, /我的台子/);
-  assert.match(a, /…/);
+  assert.match(a, /这是一个非常.*…/);
   const b = strip(spawnSync(process.execPath, [statusline], { input, encoding: 'utf8', env: clean }).stdout);
   assert.doesNotMatch(b, /@/);
+  assert.doesNotMatch(b, /会话名称/);
   assert.doesNotMatch(b, /Claude Code/);
 });
 
@@ -171,7 +172,7 @@ test('状态栏：窗口窄了自动省略，模型、上下文和额度的数�
     return strip(r.stdout).split('\n');
   };
   const busy = {
-    model: { display_name: 'Fable 5.2' }, effort: { level: 'high' }, session_name: '一个很长很长的会话名字用来占地方',
+    model: { display_name: 'Fable 5.2' }, effort: { level: 'high' }, session_name: '一个很长很长的会话名字用来占地方', transcript_path: '',
     cwd: dir, workspace: { project_dir: dir },
     cost: { total_duration_ms: 1930000, total_lines_added: 120, total_lines_removed: 30 },
     context_window: { used_percentage: 68 },
@@ -203,6 +204,10 @@ test('状态栏：窗口窄了自动省略，模型、上下文和额度的数�
   fs.writeFileSync(tp, JSON.stringify({ type: 'assistant', message: { model: 'claude-haiku-4-5-20251001', content: [], usage: { input_tokens: 10 } } }) + '\n');
   assert.doesNotMatch(run({ cwd: tmp, transcript_path: tp, model: { id: 'claude-haiku-4-5', display_name: 'Haiku 4.5' } }, 120)[0], /上轮实际/);
   assert.match(run({ cwd: tmp, transcript_path: tp, model: { id: 'claude-opus-5-5', display_name: 'Opus 5.5' } }, 120)[0], /上轮实际 · 默认 Opus 5\.5/);
+  // 降级提示和 5 小时告警同时出现在 80 列窗口：缩成"上轮实际"，三个数字都还在，不超宽
+  const degraded = run({ ...busy, cwd: tmp, workspace: { project_dir: tmp }, transcript_path: tp, model: { id: 'claude-opus-4-6[1m]', display_name: 'Opus 4.6 (1M)' }, effort: { level: 'medium' } }, 80)[0];
+  assert.match(degraded, /^Haiku 4\.5 上轮实际 │ .+ │ 上下文 68% │ 5小时 85% │ 本周 45%$/);
+  assert.ok(width(degraded) <= 74, `降级 80 列宽 ${width(degraded)}：${degraded}`);
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 

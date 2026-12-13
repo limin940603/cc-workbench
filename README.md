@@ -3,10 +3,8 @@
 给 Claude Code 装上一块"仪表盘"和一个"副驾"：一眼看清额度和进度，发送前顺手把话说清楚，子代理在干什么也看得见。Windows、macOS 一键安装，可随时一键卸载。
 
 ```
-Opus 5.5 · medium │ my-project │ 重构登录流程 │ abcd***@gmail.com · Claude Max │ 1h 30m
-Claude Code  1 CLAUDE.md · 2 MCPs · 1 钩子
-上下文 ██░░░░░░ 23% │ 5小时 █████░░░ 64% 08:10重置 │ 本周 █░░░░░░░ 3% 10/8 11:00重置
-Bash 85 ✗3 · Write 12 · Edit 4 · Read 3
+Opus 5.5 · medium │ my-project · main │ 上下文 ██░░░ 42% │ 本周 ██░░░ 34% 12/17 11:00重置
+1h 30m · +120 -30 行 │ Bash 85 ✗3 · Write 12 · Edit 4 · Read 3 │ 1 CLAUDE.md · 2 MCPs · 1 钩子
 ● Bash uv pip install -r requirements.txt 1m 20s
 ```
 
@@ -14,8 +12,8 @@ Bash 85 ✗3 · Write 12 · Edit 4 · Read 3
 
 | 组件 | 作用 |
 | --- | --- |
-| **状态栏** | 模型和推理强度、项目、会话、套餐、时长；上下文 / 5 小时 / 本周额度进度条（60% 变黄、80% 变红）；工具调用统计；正在跑的命令和子代理，以及已经等了多久 |
-| **助手栏**（输入框正上方） | `✨ 增强`：把草稿改写成清楚的指令，会参考最近几轮对话、这几轮读写过的文件和跑过的命令、项目 `CLAUDE.md` 开头，完成后写明参考了什么，可撤销，进行中可取消（60 秒超时）；每轮结束后给一句"下一步"建议，按 Tab 采用；子代理实时进度和「子代理」面板（派单原文、最近动作、回报） |
+| **状态栏** | 平时只占两行。第 1 行：模型和推理强度、项目和分支、上下文、本周额度（60% 变黄、80% 变红）；5 小时额度用到 70% 才出现。第 2 行：时长、本会话改了多少行、工具调用统计（有失败的标红）、配置数。窗口窄了自动省略次要的，数字始终在。正在跑的命令和子代理另起一行，写明已经等了多久 |
+| **助手栏**（输入框正上方） | `✨ 增强`：把草稿改写成清楚的指令，会参考最近几轮对话、这几轮读写过的文件和跑过的命令、项目 `CLAUDE.md` 开头，完成后写明参考了什么，可撤销，进行中可取消（60 秒超时）。**招式库**：攒下来的好提示词（自带 24 条，可以自己加），增强时自动挑对得上的一招融进草稿，也可以点名用。每轮结束后给一句"下一步"建议，按 Tab 采用；子代理实时进度和「子代理」面板（派单原文、最近动作、回报） |
 | **环境清单** | 每次开会话把本机已装的工具、版本和镜像告诉 Claude，让它先复用、少重复安装 |
 | **执行方式规则** | 写进 `~/.claude/CLAUDE.md` 的一小节：长下载要报进度、卡住就换源、同一做法失败两次就换思路、互不依赖的事并行做 |
 
@@ -37,7 +35,7 @@ Bash 85 ✗3 · Write 12 · Edit 4 · Read 3
 ```bash
 git clone https://github.com/limin940603/cc-workbench.git
 cd cc-workbench
-node install.js --title "我的工作台"   # --title 可省略，默认显示 "Claude Code"
+node install.js --title "我的工作台"   # --title 可省略，不设就不显示标题
 ```
 
 安装器可以重复运行（就是更新），改 `settings.json` 和 `CLAUDE.md` 之前会先备份到 `~/.claude/backups/`，你原有的其他配置原样保留。安装后它也会出现在 Claude 的技能里，以后直接对 Claude 说"更新工作台"即可。
@@ -53,14 +51,31 @@ node install.js --title "我的工作台"   # --title 可省略，默认显示 "
 | `s` | 增强风格：结构化 / 精简 / 技术 / 内容创作 | `x` | 专家模式：按任务所属领域的行家标准写 |
 | `n` | 下一步建议 开 / 关 | | |
 
-不想动鼠标时，在草稿末尾加 `++` 再回车：这条不会发出去，而是增强后放回输入框给你确认。也可以输入 `/subagents` 打开子代理面板。
+设置行里还有 `z`：招式自动匹配 开 / 关。`k` 打开招式库面板。
+
+**打字时不用离开输入框**：
+
+| 输入 | 作用 |
+| --- | --- |
+| 草稿末尾 `++` 回车 | 这条不会发出去，而是增强后放回输入框给你确认 |
+| 草稿末尾打 `++` | 弹出招式清单，接着打字筛选（名字、别名、用途都能搜），选中后回车就按这一招改写 |
+| 草稿末尾 `++?` 回车 | 打开招式库面板慢慢挑 |
+| `ctrl+x` 再按 `e` / `k` / `u` | 增强（再按一次取消）／打开招式库／换回增强前的原稿 |
+| 增强完末尾加 `--` 回车 | 同样是换回原稿 |
+
+`c++`、`i++` 这类正文不会被当成标记。改写结果里要你补的地方会标成【待补充：…】并高亮，光标停在第一处；没填就回车会先提醒一次。也可以输入 `/playbooks`、`/subagents` 打开两个面板。
+
+**招式库**：一招就是一段好用的提示词，存成一个 `.md`。自带的在插件里（根因排查、第一性原理、对抗式审查、审美把关、客户方案、短视频口播等 24 条）；你自己攒的放 `~/.claude/cc-playbooks/`，格式见那里的 `_说明.md`，存进去马上生效。最省事的存法是直接对 Claude 说"把这条存进招式库"，把原文或截图给它。
 
 **可调项**（写在 `~/.claude/settings.json` 的 `env` 里）：
 
 | 变量 | 作用 |
 | --- | --- |
-| `CC_STATUS_TITLE` | 状态栏标题，安装时用 `--title` 设置最方便 |
-| `CC_STATUS_HIDE_ACCOUNT=1` | 隐藏账号和套餐，录屏、截图分享时用 |
+| `CC_STATUS_TITLE` | 状态栏标题，安装时用 `--title` 设置最方便；不设就不显示 |
+| `CC_STATUS_SHOW_ACCOUNT=1` | 显示打码后的账号和套餐（默认不显示） |
+| `CC_STATUS_SHOW_5H=1` | 5 小时额度一直显示（默认用到 70% 才出现） |
+| `CC_STATUS_SHOW_SESSION=1` | 显示会话名（Claude Code 自动起的那个标题，默认不显示） |
+| `CC_STATUS_COLUMNS` | 手动指定窗口宽度。一般不用设：助手栏会把宽度转告状态栏，没装助手栏时按 80 列排 |
 
 ## 卸载
 
@@ -69,7 +84,7 @@ Windows 双击 `uninstall.cmd`，macOS 打开 `uninstall.command`，或运行 `n
 ## 隐私与费用
 
 - 状态栏只在本机读取 Claude Code 的会话记录和 `~/.claude.json`（套餐名称、打码后的邮箱），不联网、不上传。
-- 「增强」调用一次 Sonnet，"下一步"建议每轮调用一次 Haiku，走的都是你自己的 Claude Code 登录，计入你的额度，内容都很短。不需要时在设置行里把建议关掉即可。
+- 「增强」调用一次 Sonnet，"下一步"建议每轮调用一次 Haiku，走的都是你自己的 Claude Code 登录，计入你的额度。招式自动匹配开着时，增强会把招式清单一起发过去（几千字，连着用时走缓存）。不需要时在设置行里把建议或招式关掉即可。
 
 ## 已知限制
 
@@ -80,7 +95,7 @@ Windows 双击 `uninstall.cmd`，macOS 打开 `uninstall.command`，或运行 `n
 ## 开发
 
 ```bash
-node --test tests/install.test.js        # 安装器：Windows / 模拟 macOS 的安装、升级、卸载
+node --test tests/*.test.js              # 安装器和状态栏：Windows / 模拟 macOS 的安装、升级、卸载
 claude plugin test files/cc-copilot      # 助手栏插件
 node release/build.js                    # 在 dist/ 生成两个安装包
 ```
@@ -93,4 +108,4 @@ node release/build.js                    # 在 dist/ 生成两个安装包
 
 ---
 
-**English summary** — cc-workbench adds a multi-line status line (context, 5-hour and weekly quota bars, running tools and subagents), an assistant bar above the prompt (prompt enhancement with undo, next-step suggestions, live subagent progress), a session-start inventory of installed tools, and a short set of execution rules to `CLAUDE.md`. One-click install and uninstall on Windows and macOS; requires Node.js 18+ and Claude Code 2.1.287+ for the assistant bar. UI text is in Chinese.
+**English summary** — cc-workbench adds a compact two-line status line (model, project and branch, context and weekly quota, tool stats; adapts to the terminal width), an assistant bar above the prompt (prompt enhancement with undo, a library of reusable prompt "playbooks" that are matched automatically or picked by typing `++`, next-step suggestions, live subagent progress), a session-start inventory of installed tools, and a short set of execution rules to `CLAUDE.md`. One-click install and uninstall on Windows and macOS; requires Node.js 18+ and Claude Code 2.1.287+ for the assistant bar. UI text is in Chinese.

@@ -12,6 +12,7 @@ const TITLE = process.env.CC_STATUS_TITLE || '';
 const SHOW_ACCOUNT = process.env.CC_STATUS_SHOW_ACCOUNT === '1';
 // 5 小时额度平时不显示，用到这个比例才出现；想一直看设 CC_STATUS_SHOW_5H=1
 const SHOW_5H = process.env.CC_STATUS_SHOW_5H === '1';
+const SHOW_SESSION = process.env.CC_STATUS_SHOW_SESSION === '1';
 const FIVE_HOUR_WARN = 70;
 const HOME = os.homedir();
 // 配色原则：灰阶为主，橙色只给标题，青色只给"正在运行"，黄/红只在告警时出现。
@@ -265,8 +266,9 @@ process.stdin.on('end', () => {
     return norm(a) === norm(b) || norm(modelName(a)) === norm(b);
   };
   const actual = st.lastModel && !same(st.lastModel, inp.model?.id) && !same(st.lastModel, shown) ? st.lastModel : '';
-  const head = actual
-    ? paint('bold', modelName(actual)) + paint('dim', ` 上轮实际 · 默认 ${shown}${effort ? ' · ' + effort : ''}`)
+  // short：窗口窄时只留"上轮实际是谁"，默认模型和强度先省掉
+  const headOf = (short) => actual
+    ? paint('bold', modelName(actual)) + paint('dim', short ? ' 上轮实际' : ` 上轮实际 · 默认 ${shown}${effort ? ' · ' + effort : ''}`)
     : paint('bold', shown) + (effort ? paint('dim', ' · ' + effort) : '');
 
   // Claude Code 在状态栏左右各留了边，再留一点余量
@@ -298,9 +300,9 @@ process.stdin.on('end', () => {
   const project = path.basename(String(projectDir)) || String(projectDir);
 
   // 第 1 行：模型 │ 项目 · 分支 │ 上下文 │（5 小时，快用完才有）│ 本周
-  // 窗口窄了按这个顺序省：重置时间 → 进度条 → 分支 → 项目名截短。模型、上下文和额度的数字始终保住
+  // 窗口窄了按这个顺序省：重置时间 → 进度条和"默认模型"的说明 → 分支 → 项目名截短。模型、上下文和额度的数字始终保住
   lines.push(fit((lv) => {
-    const l1 = [head, clipW(project, lv >= 4 ? 12 : 28) + (branch && lv < 3 ? paint('dim', ' · ' + clipW(branch, 22)) : ''), `${paint('dim', '上下文')} ${meter(ctxPct, lv < 2)}`];
+    const l1 = [headOf(lv >= 2), clipW(project, lv >= 4 ? 12 : 28) + (branch && lv < 3 ? paint('dim', ' · ' + clipW(branch, 22)) : ''), `${paint('dim', '上下文')} ${meter(ctxPct, lv < 2)}`];
     if (showFh) l1.push(`${paint('dim', '5小时')} ${meter(fh.used_percentage, lv < 2)}${lv < 1 ? reset(fh.resets_at, false) : ''}`);
     if (rl.seven_day) l1.push(`${paint('dim', '本周')} ${meter(rl.seven_day.used_percentage, lv < 2)}${lv < 1 ? reset(rl.seven_day.resets_at, true) : ''}`);
     return l1.join(sep);
@@ -309,7 +311,8 @@ process.stdin.on('end', () => {
   // 第 2 行（整行灰）：标题 · 会话名 · 账号 │ 时长 · 本会话改动行数 │ 工具统计 │ 配置数
   const who = [];
   if (TITLE) who.push(paint('orange', TITLE));
-  if (inp.session_name) who.push(paint('dim', clipW(inp.session_name, 28)));
+  // 会话名是 Claude Code 自动起的，每个会话都有；默认不占地方
+  if (SHOW_SESSION && inp.session_name) who.push(paint('dim', clipW(inp.session_name, 28)));
   if (SHOW_ACCOUNT) {
     const oa = (readJSON(path.join(HOME, '.claude.json')) || {}).oauthAccount || {};
     const plan = { claude_max: 'Max', claude_pro: 'Pro', claude_team: 'Team', claude_enterprise: 'Enterprise' }[oa.organizationType] || '';
