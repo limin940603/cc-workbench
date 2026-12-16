@@ -1,1 +1,1 @@
-{ "name": "cc-copilot", "version": "0.4.0", "description": "输入框上方的助手栏：提示词增强、招式库（攒下来的好提示词，自动匹配或打 ++ 点名）、下一步建议、子代理进度", "types": "./types/index.d.ts" }
+{ "name": "cc-copilot", "version": "0.5.0", "description": "输入框上方的助手栏：提示词增强、招式库（攒下来的好提示词，自动匹配或打 ++ 点名）、下一步建议、子代理进度", "types": "./types/index.d.ts" }
