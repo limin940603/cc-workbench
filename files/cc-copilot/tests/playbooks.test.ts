@@ -530,6 +530,61 @@ test('系统提示词里多两节：招式库在哪、怎么存；收尾时"等�
   expect(mine?.text).toContain('_说明.md')
 })
 
+test('直接回车也能用招：系统提示词里带招式目录，由主对话看上下文挑；关掉开关、读不了文件时不带', async ($, on) => {
+  mock.store(on)
+  library(on, {
+    ...OWN,
+    '接着推进.md': '---\n名称: 接着推进\n何时用: 只说继续，没说做哪件\n常说: 继续, 你自主完成\n---\n把【没做完的事】往下推进。',
+    '极限.md': '---\n名称: 极限\n何时用: 大幅优化\n用法: 点名\n---\n删掉一半代码。',
+  })
+  on('command.register', () => ({ value: undefined }) as any)
+  on('session.start', (_$, e) => ({ cwd: (e as any).cwd }) as any)
+  on('prompt.compose', () => ({ sections: [{ id: 'core', text: '原有内容', scope: 'shared' }] }) as any)
+  const compose = async (tools: string[]) =>
+    ((await ($.prompt as any).compose({ model: 'm', promptModel: 'm', surfaces: ['terminal'], tools, outputStyle: null, traits: [] })).sections as { id: string; text: string }[]).find(x => x.id === 'cc-copilot:route')?.text
+  await $.session.start({ source: 'startup', cwd: '/tmp' } as any)
+
+  const text = (await compose(['Read', 'Bash']))!
+  expect(text).toContain('接着推进：只说继续，没说做哪件（"继续""你自主完成"） → /home/u/.claude/cc-playbooks/接着推进.md')
+  expect(text).toContain('根因排查')
+  // 只给目录不给正文；整段用的、只点名的、停用的不进目录
+  expect(text).not.toContain('往下推进。')
+  expect(text).not.toContain('人生设计')
+  expect(text).not.toContain('极限')
+  expect(text).not.toContain('旧方案')
+  // 同一会话里一字不变，不然提示词缓存会作废
+  expect(await compose(['Read'])).toBe(text)
+  expect(await compose(['Bash'])).toBeUndefined()
+
+  const ui = await $.ui.mount({ plugin: 'cc-copilot', surface: 'terminal', ...BAND } as any)
+  await ui.press({ key: 'more' })
+  await ui.redraw()
+  await ui.press({ key: 'playbook' })
+  expect(await compose(['Read'])).toBeUndefined()
+  await ui.unmount()
+})
+
+test('增强看得到助手最后那条长回复的结尾：要用户定的事都写在那里', async ($, on) => {
+  const asked: string[] = []
+  mock.store(on)
+  library(on)
+  composer(on, '按第二个来')
+  on('session.messages', () => ({ value: [
+    { role: 'user', text: '选个方案', toolUses: [] },
+    { role: 'assistant', text: `开头结论。${'中间过程。'.repeat(600)}等你定：1. 用甲方案 2. 用乙方案`, toolUses: [] },
+  ] }) as any)
+  on('model.complete', (_$, e) => {
+    asked.push(flat(e.prompt))
+    return { value: { isAnswered: true, text: '招式：无\n\n用乙方案', usage: { inputTokens: 1, outputTokens: 1 } } } as any
+  })
+  const ui = await $.ui.mount({ plugin: 'cc-copilot', surface: 'terminal', ...BAND } as any)
+  await ui.press({ key: 'enhance' })
+  expect(asked[0]).toContain('开头结论')
+  expect(asked[0]).toContain('2. 用乙方案')
+  expect(asked[0]!.length).toBeLessThan(4000)
+  await ui.unmount()
+})
+
 test('增强还在跑时去招式库选招：不接新活，收起来的草稿不丢', async ($, on) => {
   mock.store(on)
   library(on)

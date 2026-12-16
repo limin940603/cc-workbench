@@ -86,7 +86,7 @@ test('写法不用选：旧版存过"技术风格、专家关"也不影响，设
   const drawn = textOf(await ui.drawn())
   expect(drawn).not.toContain('风格')
   expect(drawn).not.toContain('专家')
-  expect(drawn).toContain('点增强时，从招式库挑一招')
+  expect(drawn).toContain('看上文判断你要什么')
   expect(drawn).toContain('每次回复完，猜你接着要说什么')
   // 旧设置里还在用的两项照旧：猜下一句保持关着
   expect(await ui.find({ key: 'suggest', label: '猜下一句 关' } as any)).toBeDefined()

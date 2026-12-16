@@ -15,6 +15,10 @@ export type Playbook = {
   group: string
   /** ++招式名 时也认的别的叫法 */
   aliases: string[]
+  /** 用户要用这一招时常说的短话，逗号隔开；帮着判断短句子 */
+  says: string
+  /** 招式文件的完整路径，主对话挑中后去读 */
+  path: string
   body: string
   /** 用户自己攒的（否则是插件自带的） */
   isOwn: boolean

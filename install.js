@@ -50,6 +50,9 @@ const MD_START = '<!-- cc-workbench:start -->';
 const MD_END = '<!-- cc-workbench:end -->';
 const MD_HEADING = '## 执行方式（少等待、看得见、及时换路）';
 
+// 主对话挑中一招后要读那个文件，它在项目目录外面，权限设得严时会被拦。只放行这两个招式目录的读取
+const READ_RULES = [`Read(~/.claude/mods/${PLUGIN}/playbooks/**)`, 'Read(~/.claude/cc-playbooks/**)'];
+
 // 写进 settings 的路径统一用正斜杠，Windows 的 Git Bash 和 cmd 都认
 const fwd = (p) => p.replace(/\\/g, '/');
 // Windows 上 node 在 PATH 里很稳定；macOS 从 Finder/GUI 启动的 Claude 常找不到 nvm/Homebrew 的 node，用绝对路径
@@ -143,8 +146,11 @@ function install(args) {
   dirs.push(fwd(T.mod));
   s.env.CLAUDE_CODE_PLUGIN_DIRS = dirs.join(DELIM);
   if (args.title !== undefined) s.env.CC_STATUS_TITLE = args.title;
+
+  s.permissions = s.permissions || {};
+  s.permissions.allow = [...new Set([...(s.permissions.allow || []), ...READ_RULES])];
   writeSettings(s);
-  log(`  ✓ settings.json：statusLine、SessionStart 钩子、插件目录${args.title !== undefined ? `、标题"${args.title}"` : ''}`);
+  log(`  ✓ settings.json：statusLine、SessionStart 钩子、插件目录、允许读取招式库${args.title !== undefined ? `、标题"${args.title}"` : ''}`);
 
   // 3. CLAUDE.md 执行方式规则（用标记包起来，便于更新和卸载）
   if (!args.flags.has('--no-claude-md')) {
@@ -206,6 +212,11 @@ function uninstall() {
       }
       delete s.env.CC_STATUS_TITLE;
       if (!Object.keys(s.env).length) delete s.env;
+    }
+    if (s.permissions?.allow) {
+      s.permissions.allow = s.permissions.allow.filter((r) => !READ_RULES.includes(r));
+      if (!s.permissions.allow.length) delete s.permissions.allow;
+      if (!Object.keys(s.permissions).length) delete s.permissions;
     }
     writeSettings(s);
   }

@@ -73,6 +73,9 @@ for (const platform of ['win32', 'darwin']) {
     const home = freshHome({ theme: 'dark', env: { FOO: '1' } }, '# 我的规则\n');
     run(home, ['--title', '我的台子'], platform);
     assert.equal(settingsOf(home).env.CC_STATUS_TITLE, '我的台子');
+    // 只放行两个招式目录的读取，重装不重复写
+    run(home, ['--title', '我的台子'], platform);
+    assert.deepEqual(settingsOf(home).permissions.allow, ['Read(~/.claude/mods/cc-copilot/playbooks/**)', 'Read(~/.claude/cc-playbooks/**)']);
     run(home, ['--uninstall'], platform);
     assert.deepEqual(settingsOf(home), { theme: 'dark', env: { FOO: '1' } });
     assert.equal(fs.readFileSync(path.join(home, '.claude', 'CLAUDE.md'), 'utf8'), '# 我的规则\n');

@@ -48,10 +48,10 @@ const OWN_DIR = '.claude/cc-playbooks'
 // 文件里写了"用法: 整段"的算，正文超过这个长度的也算
 const AUTO_MAX_BODY = 1500
 // 一次增强最多带这么多字的招式正文；库攒得很大时，超出的不参与自动匹配（自己攒的优先）
-const CATALOG_BUDGET = 16_000
+const CATALOG_BUDGET = 24_000
 // 面板里自带招式的分组顺序
-const GROUP_ORDER = ['写代码', '想清楚', '做内容', '把关']
-// 面板里每一招的快捷键，按顺序发
+const GROUP_ORDER = ['推进', '写代码', '想清楚', '做内容', '把关']
+// 面板里每一招的快捷键，按顺序发；发完了的只能点，或打 ++ 搜
 const PICK_KEYS = '123456789abcdefghijklmnopqrstuvwxyz'
 
 // 草稿末尾 ++ 回车 = 增强。++ 前面不能紧挨着英文字母或数字：c++、i++ 是正文，不是标记
@@ -89,7 +89,8 @@ const enhanceSystem = (rule: string, pick: 'off' | 'auto' | (string & {}) = 'off
 - 除了草稿和这一招里有的，不加别的任务和要求。篇幅跟着招式走，不要比招式正文长出一截。
 ${mark}`
     : pick === 'auto'
-      ? `- 你会看到"招式库"：用户攒下的好提示词，每条有"何时用"和正文。看草稿的意图和"何时用"是不是真的对得上，对得上才用，不要硬套；闲聊、简单问答、一句话就能说清的小改动不用招式。默认只用一条；只有第二条能补上第一条缺的关键做法时才用两条，而且两条的节奏不能打架：一条要"先停下问我、等我确认"，另一条要"直接做完交付"，就按草稿是想讨论还是想直接干活，只留一条。
+      ? `- 你会看到"招式库"：用户攒下的好提示词，每条有"何时用"、"常说"（用户要用它时会说的短话）和正文。用户说话常常很短，别因为草稿短就不用，也别只对字面：先接着"最近对话"想清楚他这句在说哪件事、想要什么结果，再看哪条的"何时用"对得上；字面像"常说"、放进上文意思却不同的，以上文为准。
+- 这几种不用招式，照原意理顺就行：同意或拒绝、回编号、回答助手刚问的问题、只补一个事实或偏好、闲聊和简单问答、话里已经说清具体动作的（改哪几处、按定好的计划执行）、只是打开某个文件。对得上才用，不要硬套。默认只用一条；只有第二条能补上第一条缺的关键做法时才用两条，而且两条的节奏不能打架：一条要"先停下问我、等我确认"，另一条要"直接做完交付"，就按草稿是想讨论还是想直接干活，只留一条。
 - 用招式时：把它的做法融进改写后的指令，用草稿和对话里的具体信息替换招式里的【】；替换不了、又会影响结果的，留成【待补充：…】（用了招式时全文最多 3 处，尽量集中在开头；次要的缺口让 Claude 按常理自己定，不留空）。招式里的硬要求（先做什么、不许做什么、怎么交付、怎么验证）要保留，原来是列表的还写成列表；和这次任务无关的部分删掉。全文不超过 400 字；用了两条要揉成一份指令，不是前后拼接。自动挑的招式只补做法，不替用户加动作：草稿没提的发布、发送、购买、删除、部署、多开 Agent，不因为招式而加进去。
 - 没用招式时：${rule}
 ${mark}`
@@ -129,6 +130,7 @@ const clipW = (s: string, max: number) => {
   return out
 }
 const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n) + '…' : s)
+const clipMiddle = (s: string, head: number, tail: number) => (s.length > head + tail ? `${s.slice(0, head)}…（中间略）…${s.slice(-tail)}` : s)
 const widthOf = (s: string) => [...s].reduce((w, ch) => w + ((ch.codePointAt(0) ?? 0) > 0x2e7f ? 2 : 1), 0)
 
 // 一步工具调用压成一行：工具名 + 最能说明它在干什么的那个参数
@@ -204,7 +206,7 @@ function parsePlaybook(raw: string, fileName: string, isOwn: boolean): Playbook 
   const isWhole = /整段/.test(meta['用法'] ?? '') || body.length > AUTO_MAX_BODY
   // 写了"用法: 点名"：要求很重的招式（比如"删掉一半代码"），只在用户点名时用，不让模型自己挑
   const isManual = /点名/.test(meta['用法'] ?? '')
-  return { name: meta['名称'] || fileName.replace(/\.md$/i, ''), when, group: meta['分类'] ?? '', aliases, body, isOwn, isWhole, isManual }
+  return { name: meta['名称'] || fileName.replace(/\.md$/i, ''), when, group: meta['分类'] ?? '', aliases, says: meta['常说'] ?? '', path: '', body, isOwn, isWhole, isManual }
 }
 
 const isWhole = (p: Playbook) => p.isWhole
@@ -241,7 +243,8 @@ async function loadPlaybooks($: EngineInterface): Promise<Playbook[]> {
     const parsed = await Promise.all(
       names.map(async name => {
         try {
-          return parsePlaybook(await $.fs.read(`${dir}/${name}`), name, isOwn) ?? `${name}（缺"何时用"或正文）`
+          const pb = parsePlaybook(await $.fs.read(`${dir}/${name}`), name, isOwn)
+          return pb ? { ...pb, path: `${dir}/${name}` } : `${name}（缺"何时用"或正文）`
         } catch (err) {
           return `${name}（读不了：${why(err)}）`
         }
@@ -303,7 +306,7 @@ function parseNamed(text: string, list: readonly Playbook[]) {
   return m ? { body: bare.slice(0, m.index).trim(), word: m[1]!, ...findPlaybook(list, m[1]!) } : null
 }
 
-const playbookBlock = (p: Playbook) => `### ${p.name}\n何时用：${p.when}\n${p.body}`
+const playbookBlock = (p: Playbook) => `### ${p.name}\n何时用：${p.when}${p.says ? `\n常说：${p.says}` : ''}\n${p.body}`
 
 // 交给模型挑的招式清单。left：库太大没放进去的条数
 function catalogOf(list: readonly Playbook[]) {
@@ -438,8 +441,10 @@ async function recentContext($: EngineInterface): Promise<Context> {
   const files = new Set<string>()
   const lines: string[] = []
   const recent = Array.isArray(all) ? all.filter(m => m.text?.trim() || m.toolUses?.length).slice(-10) : []
+  // 用户的短话多半是在接助手最后那条回复，而要他定的事、下一步都写在末尾：这一条头尾都留
+  const lastReply = recent.filter(m => m.role !== 'user' && m.text?.trim()).at(-1)
   for (const m of recent) {
-    if (m.text?.trim()) lines.push(`${m.role === 'user' ? '用户' : '助手'}：${clip(m.text.trim(), 600)}`)
+    if (m.text?.trim()) lines.push(`${m.role === 'user' ? '用户' : '助手'}：${m === lastReply ? clipMiddle(m.text.trim(), 500, 1200) : clip(m.text.trim(), 600)}`)
     // 同一条消息里的动作按动词归并：读 a、b；改 c；跑 xxx
     const byVerb = new Map<string, string[]>()
     for (const u of m.toolUses ?? []) {
@@ -1001,6 +1006,22 @@ const SAVE_RULE = {
 用户说"把这条存进招式库"（或"存成招式""收藏这个提示词"）时：在 ~/${OWN_DIR}/ 新建 <名称>.md，格式照同目录的 _说明.md（开头几行写 名称、何时用、别名、出处，后面是提示词正文，要用户自己填的地方用【】标出）。"何时用"写成"什么情况下该想起这一招"。存之前看有没有重名的；原文里的客户名、密钥、手机号这类内容不要存进去。存完告诉用户：名称、什么时候会用到、点名的写法（草稿末尾打 ++名称）。`,
 } as const
 
+// 不点增强、直接回车的话，由主对话里的 Claude 自己挑招：它看得到完整上下文，比单独问一次模型准，也不用多等。
+// 这里只给目录，挑中了再读那一招的正文，免得每次都把几十招全带上
+const routeText = (list: readonly Playbook[]) => `# 按上下文选招
+用户说话常常很短（"继续""不行""数据怎么样"），意思在上文里。每次收到他的话，先接着上文想清楚：他在说哪件事、想要什么结果。再看下面有没有一招正好对得上"何时用"；有就先用 Read 读那个文件，照里面的做法做，【】用上文的信息填，填不出又影响结果的才问。
+- 以上文为准，不对字面：引号里是他常说的短话，只是线索。同一句"发"，可能是同意发布，也可能是在回答你的问题。
+- 招式是给"要什么结果清楚、怎么做才算好却没说"的话用的。下面这些直接办，不用招：
+  - 同意、拒绝、选了某个方案、回编号、回答你刚问的问题、补一个事实或偏好（"先用 B""以后都用这个模型"）
+  - 话里已经说清具体动作的：改哪几处、装什么、跑什么、按定好的排期或计划执行
+  - 打开或给他看某一个东西；问一个为什么；等一件事跑完把结果发他
+- 一次只用一招。几招都沾边，选最贴他要的结果的；拿不准就不用，照常做，也不用说明没用。已经有技能（skill）或项目流程管这件事的，用那个。
+- 招式只补做法：用户这次说的话、项目规则和授权范围都在它前面，不因为用了招就多发布、多删除、多花钱。
+- 用了就在回复里顺带说一句"按「招式名」做的"。这份对话里读过的招不用再读。
+${list.map(p => `- ${p.name}：${p.when}${p.says ? `（"${p.says.split(/[,，、]\s*/).slice(0, 5).join('""')}"）` : ''} → ${p.path}`).join('\n')}`
+// 目录在一次会话里保持不变：系统提示词一变，前面攒的缓存就全作废。中途新存的招式用 ++ 点名马上能用，新会话起自动参与
+let routeCache: string | null = null
+
 // 收工卡是按小标题去取的；告诉助手收尾时这两样怎么写，取得到的回复才多（实测没约定时"等你定"只取得到四成）
 const WRAP_RULE = {
   id: 'cc-copilot:wrap',
@@ -1064,6 +1085,7 @@ export const register: Register = on => {
     await $.command.register({ name: 'subagents', description: '打开子代理面板：派单原文、最近动作、回报' })
     await $.command.register({ name: 'playbooks', description: '打开招式库：攒下的好提示词，点一招用到当前草稿上' })
     await tryLoadPlaybooks($)
+    routeCache = null
     return next(e)
   })
 
@@ -1098,7 +1120,7 @@ export const register: Register = on => {
       if (name.startsWith(q)) return 0
       if (name.includes(q)) return 1
       if (p.aliases.some(a => a.toLowerCase().includes(q))) return 2
-      return p.when.toLowerCase().includes(q) ? 3 : -1
+      return `${p.when} ${p.says}`.toLowerCase().includes(q) ? 3 : -1
     }
     const all = await read($, playbooks)
     // 已经打全了一招的名字：只再提示名字更长的（「方案」之后还有「方案评审」），别名和用途沾边的不再陪着弹，不然菜单一直挡着回车
@@ -1128,9 +1150,17 @@ export const register: Register = on => {
   })
 
   // 让主对话里的 Claude 知道招式库在哪、怎么存：用户看到好提示词（原文、截图、文章都行）说一句"存进招式库"就能存
-  on('prompt.compose', async (_$, e, next) => {
+  on('prompt.compose', async ($, e, next) => {
     const composed = await next(e)
-    return { sections: [...composed.sections, SAVE_RULE, WRAP_RULE] }
+    const sections = [...composed.sections, SAVE_RULE, WRAP_RULE]
+    // 没有 Read 的请求读不了招式正文，给目录也没用
+    if (!e.tools?.includes('Read') || !(await read($, prefs)).playbook) return { sections }
+    if (routeCache === null) {
+      const list = (await read($, playbooks)).filter(p => !isWhole(p) && !p.isManual)
+      if (!list.length) return { sections }
+      routeCache = routeText(list)
+    }
+    return { sections: [...sections, { id: 'cc-copilot:route', scope: 'session' as const, text: routeCache }] }
   })
 
   on('command.run', { command: 'playbooks' }, async $ => {
@@ -1241,7 +1271,7 @@ export const register: Register = on => {
     const { suggest, playbook } = await read($, prefs)
     if (!suggest) return result
     // 只提醒能直接融进一句话的招式；整段用的那种要去面板里拿
-    const moves = playbook ? (await read($, playbooks)).filter(p => !isWhole(p) && !p.isManual).slice(0, 40) : []
+    const moves = playbook ? (await read($, playbooks)).filter(p => !isWhole(p) && !p.isManual) : []
     void (async () => {
       // 增强正在跑的时候不动它的状态，不然「取消」按钮会被这边冲掉
       await update($, busy, b => b ?? 'suggesting')
@@ -1436,7 +1466,7 @@ export const register: Register = on => {
           <Box flexDirection="column">
             <Box gap={1}>
               <Button key="playbook" label={`自动挑招式 ${p.playbook ? '开' : '关'}`} hotkey="z" dimColor onPress={() => setPrefs($, { playbook: !p.playbook })} />
-              <Text dimColor>{clipW('点增强时，从招式库挑一招对得上的写进去', hintW)}</Text>
+              <Text dimColor>{clipW('看上文判断你要什么，从招式库挑一招照着做（新会话生效）', hintW)}</Text>
             </Box>
             <Box gap={1}>
               <Button key="suggest" label={`猜下一句 ${p.suggest ? '开' : '关'}`} hotkey="n" dimColor onPress={() => setPrefs($, { suggest: !p.suggest })} />
@@ -1457,7 +1487,7 @@ export const register: Register = on => {
     const nameW = Math.max(0, ...list.map(p => widthOf(p.name)))
     const row = (p: Playbook, i: number) => (
       <Button key={`pick-${p.name}`} hotkey={PICK_KEYS[i]} plain onPress={() => usePlaybook($, p)}>
-        {p.name + ' '.repeat(nameW - widthOf(p.name))} <Text dimColor>{clipW(`${isWhole(p) ? '整段用 · ' : p.isManual ? '只点名 · ' : ''}${p.when}`, Math.max(10, cols - nameW - 6))}</Text>
+        {(PICK_KEYS[i] ? '' : '   ') + p.name + ' '.repeat(nameW - widthOf(p.name))} <Text dimColor>{clipW(`${isWhole(p) ? '整段用 · ' : p.isManual ? '只点名 · ' : ''}${p.when}`, Math.max(10, cols - nameW - 6))}</Text>
       </Button>
     )
     // 分组标题：自己攒的一组，自带的按分类各一组
