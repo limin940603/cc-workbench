@@ -59,7 +59,7 @@ function world(on: any, over: Partial<World> = {}) {
     modes: [],
     ...over,
   }
-  mock.store(on, { prefs: { style: 'structured', suggest: false } })
+  mock.store(on, { prefs: { suggest: false } })
   mock.clock(on)
   on('env.get', (_$: unknown, e: any) => ({ value: w.env[e.name] }))
   on('fs.exists', (_$: unknown, e: any) => ({ value: String(e.path) in w.files }))

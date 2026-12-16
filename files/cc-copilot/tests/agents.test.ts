@@ -62,10 +62,10 @@ test('主对话自己的工具调用不算子代理', async ($, on) => {
   expect(textOf(await band.drawn())).not.toContain('子代理')
 })
 
-test('专家开关：开着时增强按领域行家标准写，关掉后不带', async ($, on) => {
+test('写法不用选：旧版存过"技术风格、专家关"也不影响，设置行只剩两个带说明的开关', async ($, on) => {
   const systems: string[] = []
-  mock.store(on)
-  // 草稿要长过"短草稿"的线：一两句话的精简改写里放不下角色句，不带专家规则
+  mock.store(on, { prefs: { style: 'technical', suggest: false, expert: false, playbook: true } })
+  on('session.start', (_$, e) => ({ cwd: (e as any).cwd }) as any)
   on('prompt.read', () => ({ value: { text: '给职业学校做一条招生短视频脚本，面向初三家长，时长一分钟左右', cursor: 0 } }))
   on('session.messages', () => ({ value: [] }) as any)
   on('model.complete', (_$, e) => {
@@ -73,15 +73,22 @@ test('专家开关：开着时增强按领域行家标准写，关掉后不带',
     return { value: { isAnswered: true, text: '改写后', usage: { inputTokens: 1, outputTokens: 1 } } } as any
   })
   on('prompt.fill', () => ({ isFilled: true }))
+  await $.session.start({ source: 'startup', cwd: '/tmp' } as any)
 
   const ui = await $.ui.mount({ plugin: 'cc-copilot', surface: 'terminal', ...BAND(false) } as any)
   await ui.press({ key: 'enhance' })
-  expect(systems[0]).toContain('资深')
+  expect(systems[0]).toContain('发布平台')
+  expect(systems[0]).toContain('怎么验证')
+  expect(systems[0]).not.toContain('写成工程任务')
   await ui.redraw()
   await ui.press({ key: 'more' }) // 设置行默认收起，先展开
   await ui.redraw()
-  await ui.press({ key: 'expert' })
-  await ui.redraw()
-  await ui.press({ key: 'enhance' })
-  expect(systems[1]).not.toContain('资深')
+  const drawn = textOf(await ui.drawn())
+  expect(drawn).not.toContain('风格')
+  expect(drawn).not.toContain('专家')
+  expect(drawn).toContain('点增强时，从招式库挑一招')
+  expect(drawn).toContain('每次回复完，猜你接着要说什么')
+  // 旧设置里还在用的两项照旧：猜下一句保持关着
+  expect(await ui.find({ key: 'suggest', label: '猜下一句 关' } as any)).toBeDefined()
+  await ui.unmount()
 })

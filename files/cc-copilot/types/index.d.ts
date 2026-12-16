@@ -1,13 +1,7 @@
 export type Busy = 'enhancing' | 'suggesting' | null
-export type Style = 'structured' | 'concise' | 'technical' | 'creative'
-
 export type Prefs = {
-  /** 增强提示词的风格 */
-  style: Style
   /** 每轮结束后是否生成"下一步"建议 */
   suggest: boolean
-  /** 增强和建议是否先判断任务所属领域，按该领域行家的标准来写 */
-  expert: boolean
   /** 增强时是否自动从招式库里挑对得上的招式融进去 */
   playbook: boolean
 }

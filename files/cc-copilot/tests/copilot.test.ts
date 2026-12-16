@@ -16,7 +16,7 @@ const noLibrary = (on: any) => {
   on('fs.exists', () => ({ value: false }))
 }
 
-test('增强：带上最近对话和所选风格，草稿被改写、可撤销', async ($, on) => {
+test('增强：带上最近对话，草稿被改写、可撤销', async ($, on) => {
   const fills: string[] = []
   const asked: { system?: string; prompt: string }[] = []
   let draft = '帮我写个文案'
@@ -39,10 +39,6 @@ test('增强：带上最近对话和所选风格，草稿被改写、可撤销',
     asked.length = 0
     draft = '帮我写个文案'
     const ui = await $.ui.mount({ plugin: 'cc-copilot', surface, ...BAND } as any)
-    await ui.press({ key: 'more' }) // 设置行默认收起，先展开
-    await ui.redraw()
-    await ui.press({ key: 'style' }) // 结构化 → 精简
-    await ui.redraw()
     await ui.press({ key: 'enhance' })
     expect(asked[0]?.prompt).toContain('某职业学校')
     expect(asked[0]?.prompt).toContain('帮我写个文案')
@@ -51,13 +47,6 @@ test('增强：带上最近对话和所选风格，草稿被改写、可撤销',
     await ui.redraw()
     await ui.press({ key: 'undo' })
     expect(fills[1]).toBe('帮我写个文案')
-    // 把风格转回结构化，下一轮循环从同一起点开始
-    for (let i = 0; i < 3; i++) {
-      await ui.redraw()
-      await ui.press({ key: 'style' })
-    }
-    await ui.redraw()
-    await ui.press({ key: 'more' }) // 收起，下一轮从默认状态开始
     await ui.unmount()
   }
 })
@@ -101,14 +90,14 @@ test('增强：带上这几轮读写的文件、跑过的命令和项目规则�
   expect(prompt.indexOf('项目规则')).toBeLessThan(prompt.indexOf('最近对话'))
   expect(prompt.endsWith(`草稿：\n${draft}`)).toBe(true)
   expect(asked[0]?.system).toContain('动作')
-  // 草稿不短，默认风格保持结构化
+  // 草稿不短，按事情的类型补要点
   expect(asked[0]?.system).toContain('3 倍')
   await ui.redraw()
   expect(await ui.find({ type: 'Text', text: /参考了最近 2 条对话、1 个文件、项目规则/ })).toBeDefined()
   await ui.unmount()
 })
 
-test('增强：没有项目规则文件时照常工作，短草稿按精简处理', async ($, on) => {
+test('增强：没有项目规则文件时照常工作，短草稿只理顺不展开', async ($, on) => {
   const asked: { system?: string; prompt: string }[] = []
   mock.store(on)
   noLibrary(on)
@@ -126,7 +115,7 @@ test('增强：没有项目规则文件时照常工作，短草稿按精简处�
   expect(asked[0]?.prompt).toBe('草稿：\n帮我写个文案')
   expect(asked[0]?.system).toContain('1.5 倍')
   await ui.redraw()
-  expect(await ui.find({ type: 'Text', text: /草稿短，按精简处理，没有可参考的对话和项目规则/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /草稿短，只理顺没展开，没有可参考的对话和项目规则/ })).toBeDefined()
   await ui.unmount()
 })
 
@@ -147,7 +136,7 @@ test('草稿为空时不调用模型', async ($, on) => {
 
 test('关掉建议后，轮次结束不再调用模型', async ($, on) => {
   let calls = 0
-  mock.store(on, { prefs: { style: 'structured', suggest: false } })
+  mock.store(on, { prefs: { suggest: false } })
   noLibrary(on)
   on('model.complete', () => {
     calls += 1
@@ -165,7 +154,7 @@ test('关掉建议后，轮次结束不再调用模型', async ($, on) => {
 
 test('建议开着时，轮次结束调用一次小模型并给出建议', async ($, on) => {
   let calls = 0
-  mock.store(on, { prefs: { style: 'structured', suggest: true } })
+  mock.store(on, { prefs: { suggest: true } })
   noLibrary(on)
   on('model.complete', () => {
     calls += 1

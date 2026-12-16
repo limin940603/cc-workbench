@@ -117,7 +117,7 @@ test('模型判断不用招式、或没按格式回答时，照常增强', async
     await ui.press({ key: 'enhance' })
     expect(box.fills.at(-1)).toBe('把标题改成红色')
     await ui.redraw()
-    expect(await ui.find({ type: 'Text', text: /已增强（草稿短，按精简处理，/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /已增强（草稿短，只理顺没展开，/ })).toBeDefined()
   }
   await ui.unmount()
 })
@@ -406,7 +406,7 @@ test('下一步建议点了招式的名：末尾带上 ++招式名，采用后�
   const shown: string[] = []
   const replies = ['用对抗式审查过一遍刚才的改动\n招式：对抗式审查', '招式：对抗式审查\n\n对导出功能做对抗式审查', '先不用对抗式审查，跑一遍测试']
   composer(on, '')
-  mock.store(on, { prefs: { style: 'structured', suggest: true } })
+  mock.store(on, { prefs: { suggest: true } })
   library(on)
   on('command.register', (_$, e) => ({ value: { command: (e as any).name } }) as any)
   on('model.complete', (_$, e) => {

@@ -1,24 +1,23 @@
 // 输入框上方的助手栏：
-// 1. 「✨ 增强」按所选风格改写草稿（可选，不点就不发生），会参考最近对话、这几轮读写过的文件和命令、项目 CLAUDE.md 开头，原稿可撤销；栏里写明参考了什么；
+// 1. 「✨ 增强」改写草稿，写法按草稿是代码、内容、方案还是提问自动定（可选，不点就不发生），会参考最近对话、这几轮读写过的文件和命令、项目 CLAUDE.md 开头，原稿可撤销；栏里写明参考了什么；
 //    进行中可点「取消」，超过 60 秒自动放弃，两种情况原稿都不动；
 //    键盘党：草稿末尾加 ++ 再回车，不发送，改为增强后放回输入框；不满意，末尾加 -- 再回车换回原稿；
 //    改写是边生成边写进输入框的，不用干等；结果同时钉在输入框下面那一行（改写长了助手栏会被挤掉，那一行不会）；
 // 2. 每轮结束后预测"下一步"，作为栏内提示和输入框灰字建议（Tab 采用），可关；
-// 3. 「专家」开关：增强和建议先判断任务属于哪个领域，按该领域行家的标准来写；
-// 4. 招式库：一招一个 .md 文件的好提示词（自带的在插件 playbooks/，自己攒的在 ~/.claude/cc-playbooks/）。
+// 3. 招式库：一招一个 .md 文件的好提示词（自带的在插件 playbooks/，自己攒的在 ~/.claude/cc-playbooks/）。
 //    增强时自动挑对得上的招式融进草稿；「招式库」面板里可以点名用某一招；草稿末尾 ++招式名 回车也行，++? 回车打开面板挑；
 //    "下一步"建议在合适的节点会提醒用哪一招。解决的是"好提示词到用的时候想不起来"；
-// 5. 子代理可见：栏里实时显示每个子代理正在做的那一步，「子代理」面板里看派单原文、最近动作和回报。
+// 4. 子代理可见：栏里实时显示每个子代理正在做的那一步，「子代理」面板里看派单原文、最近动作和回报。
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { AgentTrack, Busy, Playbook, Prefs, Style, Wrap, WrapFile } from '../types'
+import type { AgentTrack, Busy, Playbook, Prefs, Wrap, WrapFile } from '../types'
 
 const suggestion = atom({ plugin: 'cc-copilot', key: 'suggestion' } as const, null as string | null)
 const busy = atom({ plugin: 'cc-copilot', key: 'busy' } as const, null as Busy)
 const undo = atom({ plugin: 'cc-copilot', key: 'undo' } as const, null as string | null)
 const note = atom({ plugin: 'cc-copilot', key: 'note' } as const, null as string | null)
-const prefs = atom({ plugin: 'cc-copilot', key: 'prefs' } as const, { style: 'structured', suggest: true, expert: true, playbook: true } as Prefs)
+const prefs = atom({ plugin: 'cc-copilot', key: 'prefs' } as const, { suggest: true, playbook: true } as Prefs)
 const isOpen = atom({ plugin: 'cc-copilot', key: 'isOpen' } as const, false)
 const agents = atom({ plugin: 'cc-copilot', key: 'agents' } as const, [] as AgentTrack[])
 const playbooks = atom({ plugin: 'cc-copilot', key: 'playbooks' } as const, [] as Playbook[])
@@ -30,32 +29,17 @@ const ready = atom({ plugin: 'cc-copilot', key: 'ready' } as const, null as stri
 const tabOk = atom({ plugin: 'cc-copilot', key: 'tabOk' } as const, true)
 const wrap = atom({ plugin: 'cc-copilot', key: 'wrap' } as const, null as Wrap | null)
 
-const STYLES: readonly { id: Style; label: string; rule: string }[] = [
-  {
-    id: 'structured',
-    label: '结构化',
-    rule: '按需补全结构：要做什么（目标）、已知背景、具体要求与约束、交付形式和完成标准。草稿很短很明确时只做轻量润色，不硬套结构。长度不超过原文的 3 倍。',
-  },
-  {
-    id: 'concise',
-    label: '精简',
-    rule: '只消除歧义、补上缺失的关键约束，不加小标题和列表结构，保持一两句话的形态。长度不超过原文的 1.5 倍。',
-  },
-  {
-    id: 'technical',
-    label: '技术',
-    rule: '写成工程任务：点明涉及的文件/模块/命令（只用草稿和对话里出现过的），说明边界（哪些不要动）、验收方式（怎么算做完、怎么验证）。长度不超过原文的 3 倍。',
-  },
-  {
-    id: 'creative',
-    label: '内容创作',
-    rule: '写成内容创作任务：点明发布平台、目标读者、口吻、篇幅、素材来源；要求保留作者本人的观点和经历，区分实测与推测，不编造数据和背书。长度不超过原文的 3 倍。',
-  },
-]
-
-const EXPERT_RULE =
-  '先判断这个任务属于哪个专业领域（例如产品经理、前端工程、短视频编导、电商视觉、职教课程设计、商务沟通、数据分析），再以该领域资深从业者下任务单的方式改写：开头用一句"请以资深××的专业标准完成"点明角色；补上这个领域的行家一定会交代、外行常漏掉的关键要素（只列要素名和草稿/对话里已有的信息，没有的不要编）。'
-const EXPERT_SUGGEST = '先判断任务所属的专业领域，优先建议该领域行家在这个节点会做的下一步（例如验证、对照验收标准、排查风险、复盘沉淀），而不是泛泛的"继续"。'
+// 怎么改写由草稿自己决定，不让用户选：以前有"风格"和"专家"两个开关，用户分不清作用，
+// 拿同一批草稿实测，选哪个差别也不大
+const AUTO_RULE = `先认出这件事最后要交的是什么，只按对应的那一类补要点；要点只用草稿和对话里有的信息，没有的不编：
+  - 改代码、改配置、排查问题：涉及的文件/模块/命令，哪些不要动，怎么算做完、怎么验证。
+  - 写文案、脚本、文章、海报：发布平台、给谁看、口吻、篇幅、素材来源；保留作者本人的观点和经历，区分实测与推测，不编数据和背书。
+  - 做方案、调研、对比、分析：拿来做什么决定，范围，交付形式，完成标准。
+  - 提问、讨论、要个判断、回答上一轮：只消除歧义，保持一两句话，不加小标题和列表。
+- 这一行的内行一定会交代、外行常漏掉的要求，草稿或对话里有依据的就直接写进去；不写"请以资深××的标准"这类角色句，也不要说明你把它归成了哪一类。
+- 长度跟着事情走：一两句能说清的就一两句，最长不超过原文的 3 倍。`
+// 草稿很短时用这条，免得一句话被撑成一页
+const SHORT_RULE = '只消除歧义、补上缺失的关键约束，不加小标题和列表结构，保持一两句话的形态。长度不超过原文的 1.5 倍。'
 const PANE = 'subagents'
 const PLAYBOOK_PANE = 'playbooks'
 // 自己攒的招式放这里（相对用户主目录）；不放插件目录里，重装插件不会丢
@@ -81,7 +65,7 @@ const BROWSE_MARK = /(?<![A-Za-z0-9_+])\s*\+\+\s*[?？]\s*$/
 const STREAM_STEP = 24
 // 草稿末尾 ++招式名：点名用这一招（++ 和名字之间不留空格）。名字对不上任何招式时不算标记，照常发送
 const NAMED_MARK = /(?<![A-Za-z0-9_+])\s*\+\+([^\s+]{1,24})\s*$/
-// 草稿不超过这个字数时，默认风格自动降为精简
+// 草稿不超过这个字数时，按 SHORT_RULE 改写
 const SHORT_DRAFT = 20
 // 增强最多等这么久；Sonnet 写满 1500 token 通常 20～30 秒，留一倍余量
 const ENHANCE_TIMEOUT_MS = 60_000
@@ -95,8 +79,7 @@ let readyOriginal: string | null = null
 const STORE_KEY = 'prefs'
 
 // pick：这次怎么用招式库。off 不用；auto 让模型自己挑；其余是用户点名的招式名
-const enhanceSystem = (rule: string, expert = false, pick: 'off' | 'auto' | (string & {}) = 'off') => {
-  const style = `${rule}${expert ? `\n- ${EXPERT_RULE}` : ''}`
+const enhanceSystem = (rule: string, pick: 'off' | 'auto' | (string & {}) = 'off') => {
   const forced = pick !== 'off' && pick !== 'auto'
   const mark = '- 输出格式：第一行只写"招式：名称"（用了两条就用顿号隔开，没用写"招式：无"），这一行不写别的；空一行，再写改写后的提示词。'
   const playbook = forced
@@ -108,9 +91,9 @@ ${mark}`
     : pick === 'auto'
       ? `- 你会看到"招式库"：用户攒下的好提示词，每条有"何时用"和正文。看草稿的意图和"何时用"是不是真的对得上，对得上才用，不要硬套；闲聊、简单问答、一句话就能说清的小改动不用招式。默认只用一条；只有第二条能补上第一条缺的关键做法时才用两条，而且两条的节奏不能打架：一条要"先停下问我、等我确认"，另一条要"直接做完交付"，就按草稿是想讨论还是想直接干活，只留一条。
 - 用招式时：把它的做法融进改写后的指令，用草稿和对话里的具体信息替换招式里的【】；替换不了、又会影响结果的，留成【待补充：…】（用了招式时全文最多 3 处，尽量集中在开头；次要的缺口让 Claude 按常理自己定，不留空）。招式里的硬要求（先做什么、不许做什么、怎么交付、怎么验证）要保留，原来是列表的还写成列表；和这次任务无关的部分删掉。全文不超过 400 字；用了两条要揉成一份指令，不是前后拼接。自动挑的招式只补做法，不替用户加动作：草稿没提的发布、发送、购买、删除、部署、多开 Agent，不因为招式而加进去。
-- 没用招式时：${style}
+- 没用招式时：${rule}
 ${mark}`
-      : `- ${style}`
+      : `- ${rule}`
   return `你是提示词优化助手。用户会给你一段准备发给 Claude Code（能读写文件、运行命令、调研和写作的 AI 工作搭档）的草稿，把它改写成更清晰、可直接执行的指令。
 先判断草稿的意图：提问、要一个判断、讨论、检查、创作、让它动手做或改，还是对上一轮的简单回答。意图不能变：提问还是提问，评估还是评估，动手还是动手。
 规则：
@@ -128,6 +111,7 @@ ${playbook}
 const SUGGEST_SYSTEM = `根据用户上一条请求和 AI 助手的回复，预测用户最可能发出的下一条指令。
 要求：一句中文，不超过 30 个字，用用户自己的口吻写成祈使句，具体、可直接发送。
 如果助手在等用户确认或回答问题，就写出最合理的确认或回答。
+否则优先写这一行的内行在这个节点会做的下一步（验证、对照验收标准、排查风险、复盘沉淀），不要泛泛的"继续"。
 只输出这句话，不加引号和解释。`
 // 到了该用某一招的节点，在"下一步"里点名提醒：好提示词想不起来的时候，由它来想
 const suggestPlaybooks = (list: readonly Playbook[]) =>
@@ -146,11 +130,6 @@ const clipW = (s: string, max: number) => {
 }
 const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n) + '…' : s)
 const widthOf = (s: string) => [...s].reduce((w, ch) => w + ((ch.codePointAt(0) ?? 0) > 0x2e7f ? 2 : 1), 0)
-const labelOf = <T,>(list: readonly { id: T; label: string }[], id: T) => list.find(x => x.id === id)?.label ?? String(id)
-const nextOf = <T,>(list: readonly { id: T }[], id: T): T => {
-  const i = list.findIndex(x => x.id === id)
-  return (list[(i + 1) % list.length] ?? list[0]!).id
-}
 
 // 一步工具调用压成一行：工具名 + 最能说明它在干什么的那个参数
 function describeStep(e: { tool: string } & Record<string, unknown>) {
@@ -194,8 +173,8 @@ const mmss = (ms: number) => {
 async function setPrefs($: EngineInterface, patch: Partial<Prefs>) {
   const p = { ...(await read($, prefs)), ...patch }
   await update($, prefs, () => p)
-  // 风格和开关跨会话记住
-  await $.store.set(STORE_KEY, { style: p.style, suggest: p.suggest, expert: p.expert, playbook: p.playbook })
+  // 开关跨会话记住
+  await $.store.set(STORE_KEY, { suggest: p.suggest, playbook: p.playbook })
 }
 
 // ---------- 招式库 ----------
@@ -558,10 +537,8 @@ async function enhance($: EngineInterface, draft: string, { from = 'button', for
   }
   try {
     pin($, forced ? `✨ 正在按招式「${forced.name}」增强…` : '✨ 正在增强…')
-    const { style, expert, playbook } = await read($, prefs)
-    // 默认风格下，很短的草稿不套结构骨架，按精简处理，免得一句话被撑成一页
-    const effective: Style = style === 'structured' && text.length <= SHORT_DRAFT ? 'concise' : style
-    const rule = STYLES.find(s => s.id === effective)?.rule ?? STYLES[0]!.rule
+    const { playbook } = await read($, prefs)
+    const isShort = text.length <= SHORT_DRAFT
     const context = await recentContext($)
     // 点名的只带那一招；自动的带上整个清单让模型挑；关了或库是空的就和以前一样
     const lib = !forced && playbook ? await tryLoadPlaybooks($) : null
@@ -572,8 +549,7 @@ async function enhance($: EngineInterface, draft: string, { from = 'button', for
     const reply = $.model.stream(
       {
         model: 'sonnet',
-        // 精简态下一两句话写不下"请以资深××"的角色句，不带专家规则
-        system: enhanceSystem(rule, expert && effective !== 'concise', pick),
+        system: enhanceSystem(isShort ? SHORT_RULE : AUTO_RULE, pick),
         // 招式库每次都一样，放最前面并标记缓存：几分钟内连着增强，这一大段不用重新算
         prompt: names ? [{ text: `招式库：\n${catalog!.text}\n\n`, cache: true as const }, { text: ask }] : ask,
         maxTokens: 2000,
@@ -623,7 +599,7 @@ async function enhance($: EngineInterface, draft: string, { from = 'button', for
     const unread = (await read($, skipped)).length
     // 用了招式就把招式名说在最前面：这是用户最想知道的依据
     const how = [
-      used.length ? `用了招式：${used.join('、')}` : effective !== style ? '草稿短，按精简处理' : '',
+      used.length ? `用了招式：${used.join('、')}` : isShort ? '草稿短，只理顺没展开' : '',
       describeContext(context),
       catalog?.left ? `招式库太大，${catalog.left} 条没参与自动匹配` : '',
       lib?.error ? `招式库没读到（${clip(lib.error, 60)}），这次没用招式` : '',
@@ -1082,8 +1058,8 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const saved = (await $.store.get(STORE_KEY)) as Partial<Prefs> | undefined
     if (saved && typeof saved === 'object') {
-      const style = STYLES.some(s => s.id === saved.style) ? saved.style! : 'structured'
-      await update($, prefs, p => ({ ...p, style, suggest: saved.suggest !== false, expert: saved.expert !== false, playbook: saved.playbook !== false }))
+      // 旧版存过的 style、expert 不再读
+      await update($, prefs, () => ({ suggest: saved.suggest !== false, playbook: saved.playbook !== false }))
     }
     await $.command.register({ name: 'subagents', description: '打开子代理面板：派单原文、最近动作、回报' })
     await $.command.register({ name: 'playbooks', description: '打开招式库：攒下的好提示词，点一招用到当前草稿上' })
@@ -1262,7 +1238,7 @@ export const register: Register = on => {
     await update($, wrap, () => card)
     tellSidebar($, sidebarOf(e.answer, card?.asks ?? []))
     if (!lastPrompt) return result
-    const { suggest, expert, playbook } = await read($, prefs)
+    const { suggest, playbook } = await read($, prefs)
     if (!suggest) return result
     // 只提醒能直接融进一句话的招式；整段用的那种要去面板里拿
     const moves = playbook ? (await read($, playbooks)).filter(p => !isWhole(p) && !p.isManual).slice(0, 40) : []
@@ -1272,7 +1248,7 @@ export const register: Register = on => {
       try {
         const r = await $.model.complete({
           model: 'haiku',
-          system: [SUGGEST_SYSTEM, expert ? EXPERT_SUGGEST : '', moves.length ? suggestPlaybooks(moves) : ''].filter(Boolean).join('\n'),
+          system: [SUGGEST_SYSTEM, moves.length ? suggestPlaybooks(moves) : ''].filter(Boolean).join('\n'),
           prompt: `用户上一条请求：\n${clip(lastPrompt, 1500)}\n\n助手的回复：\n${clip(e.answer, 4000)}`,
           maxTokens: 100,
         })
@@ -1332,6 +1308,8 @@ export const register: Register = on => {
     const rd = await read($, ready)
     const canTab = await read($, tabOk)
     const open = await read($, isOpen)
+    // 设置行里开关后面那句说明的宽度
+    const hintW = Math.max(10, cols - 24)
     const card = await read($, wrap)
     // 收工卡：等你定的事（数字键直接选），文件一排；放不下的文件收成 +N
     const room = Math.max(20, cols - 10)
@@ -1454,13 +1432,16 @@ export const register: Register = on => {
           <Button key="more" label={open ? '收起' : '设置'} hotkey="o" dimColor onPress={() => update($, isOpen, v => !v)} />
         </Box>
         {open ? (
-          <Box gap={1}>
-            <Text dimColor>增强</Text>
-            <Button key="style" label={`风格 ${labelOf(STYLES, p.style)}`} hotkey="s" dimColor onPress={() => setPrefs($, { style: nextOf(STYLES, p.style) })} />
-            <Button key="expert" label={`专家 ${p.expert ? '开' : '关'}`} hotkey="x" dimColor onPress={() => setPrefs($, { expert: !p.expert })} />
-            <Button key="playbook" label={`招式 ${p.playbook ? '自动' : '关'}`} hotkey="z" dimColor onPress={() => setPrefs($, { playbook: !p.playbook })} />
-            <Text dimColor>建议</Text>
-            <Button key="suggest" label={p.suggest ? '开' : '关'} hotkey="n" dimColor onPress={() => setPrefs($, { suggest: !p.suggest })} />
+          // 一行一个开关，后面写明它管什么：只有名字的开关，过几天就忘了是干嘛的
+          <Box flexDirection="column">
+            <Box gap={1}>
+              <Button key="playbook" label={`自动挑招式 ${p.playbook ? '开' : '关'}`} hotkey="z" dimColor onPress={() => setPrefs($, { playbook: !p.playbook })} />
+              <Text dimColor>{clipW('点增强时，从招式库挑一招对得上的写进去', hintW)}</Text>
+            </Box>
+            <Box gap={1}>
+              <Button key="suggest" label={`猜下一句 ${p.suggest ? '开' : '关'}`} hotkey="n" dimColor onPress={() => setPrefs($, { suggest: !p.suggest })} />
+              <Text dimColor>{clipW('每次回复完，猜你接着要说什么，按 Tab 采用', hintW)}</Text>
+            </Box>
           </Box>
         ) : null}
       </Box>
