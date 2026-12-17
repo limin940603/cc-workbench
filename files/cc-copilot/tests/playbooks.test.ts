@@ -78,11 +78,12 @@ test('增强自动挑招式：清单交给模型，第一行的招式标记不�
   await ui.redraw()
   await ui.press({ key: 'enhance' })
   const prompt = asked[0]?.prompt ?? ''
-  expect(asked[0]?.system).toContain('默认只用一条')
+  expect(asked[0]?.system).toContain('最多用一条')
   expect(asked[0]?.system).toContain('第一行只写"招式：名称"')
   // 用户的意图排在招式前面；自动挑的招式不能替用户加动作
   expect(asked[0]?.system).toContain('意图不能变')
   expect(asked[0]?.system).toContain('不因为招式而加进去')
+  expect(asked[0]?.system).toContain('草稿是提问、评估、复盘的，只要结论和改法，不写成动手改')
   // 自己攒的排在自带的前面；整段用的长招式、格式不对的文件不进清单
   expect(prompt).toContain('招式库：\n### AI 产品')
   expect(prompt.indexOf('### 双层解释')).toBeLessThan(prompt.indexOf('### 根因排查'))
@@ -552,6 +553,11 @@ test('直接回车也能用招：系统提示词里带招式目录，由主对�
   expect(text).not.toContain('人生设计')
   expect(text).not.toContain('极限')
   expect(text).not.toContain('旧方案')
+  // 用了招也不能改变用户要的是什么：只问不改、先别动手一直算数、不编清单外的招
+  expect(text).toContain('就只给结论和改法，不动文件')
+  expect(text).toContain('在他放开之前一直算数')
+  expect(text).toContain('不因为用了招就多改文件、多派活、多发布、多删除、多花钱')
+  expect(text).toContain('只从下面的清单里挑')
   // 同一会话里一字不变，不然提示词缓存会作废
   expect(await compose(['Read'])).toBe(text)
   expect(await compose(['Bash'])).toBeUndefined()
