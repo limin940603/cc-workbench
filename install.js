@@ -53,6 +53,17 @@ const MD_HEADING = '## 执行方式（少等待、看得见、及时换路）';
 // 主对话挑中一招后要读那个文件，它在项目目录外面，权限设得严时会被拦。只放行这两个招式目录的读取
 const READ_RULES = [`Read(~/.claude/mods/${PLUGIN}/playbooks/**)`, 'Read(~/.claude/cc-playbooks/**)'];
 
+// 安装时加了哪几条读取放行，记在插件目录里；没有这个文件（老版本装的）就当成都是用户自己的，卸载时不删
+const ADDED_FILE = path.join(T.mod, '.added-read-rules.json');
+function readAdded() {
+  try {
+    const list = JSON.parse(fs.readFileSync(ADDED_FILE, 'utf8'));
+    return Array.isArray(list) ? list.filter((r) => READ_RULES.includes(r)) : [];
+  } catch {
+    return [];
+  }
+}
+
 // 写进 settings 的路径统一用正斜杠，Windows 的 Git Bash 和 cmd 都认
 const fwd = (p) => p.replace(/\\/g, '/');
 // Windows 上 node 在 PATH 里很稳定；macOS 从 Finder/GUI 启动的 Claude 常找不到 nvm/Homebrew 的 node，用绝对路径
@@ -122,6 +133,7 @@ function install(args) {
   fs.copyFileSync(path.join(SRC, 'statusline.js'), T.statusline);
   fs.copyFileSync(path.join(SRC, 'env-inventory.js'), T.inventory);
   for (const old of LEGACY_PLUGINS) fs.rmSync(path.join(T.mods, old), { recursive: true, force: true });
+  const addedBefore = readAdded(); // 插件目录马上要清空，先把上次的记录读出来
   fs.rmSync(T.mod, { recursive: true, force: true });
   fs.mkdirSync(T.mods, { recursive: true });
   fs.cpSync(path.join(SRC, PLUGIN), T.mod, { recursive: true });
@@ -148,7 +160,11 @@ function install(args) {
   if (args.title !== undefined) s.env.CC_STATUS_TITLE = args.title;
 
   s.permissions = s.permissions || {};
-  s.permissions.allow = [...new Set([...(s.permissions.allow || []), ...READ_RULES])];
+  // 记下哪几条是这次（或以前几次）安装加的：用户原来就有的同名规则，卸载时不能跟着删
+  const had = s.permissions.allow || [];
+  const added = READ_RULES.filter((r) => !had.includes(r) || addedBefore.includes(r));
+  fs.writeFileSync(ADDED_FILE, JSON.stringify(added));
+  s.permissions.allow = [...new Set([...had, ...READ_RULES])];
   writeSettings(s);
   log(`  ✓ settings.json：statusLine、SessionStart 钩子、插件目录、允许读取招式库${args.title !== undefined ? `、标题"${args.title}"` : ''}`);
 
@@ -193,6 +209,7 @@ function install(args) {
 
 function uninstall() {
   log(`卸载 Claude Code 工作台 ← ${CLAUDE}`);
+  const added = readAdded();
   for (const f of [T.statusline, T.inventory, T.inventoryCache]) fs.rmSync(f, { force: true });
   for (const n of [PLUGIN, ...LEGACY_PLUGINS]) fs.rmSync(path.join(T.mods, n), { recursive: true, force: true });
 
@@ -214,7 +231,7 @@ function uninstall() {
       if (!Object.keys(s.env).length) delete s.env;
     }
     if (s.permissions?.allow) {
-      s.permissions.allow = s.permissions.allow.filter((r) => !READ_RULES.includes(r));
+      s.permissions.allow = s.permissions.allow.filter((r) => !added.includes(r));
       if (!s.permissions.allow.length) delete s.permissions.allow;
       if (!Object.keys(s.permissions).length) delete s.permissions;
     }

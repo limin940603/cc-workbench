@@ -83,6 +83,16 @@ for (const platform of ['win32', 'darwin']) {
   });
 }
 
+test('用户原来就有的同名读取规则：重装不算成我们加的，卸载后还在', () => {
+  const mine = 'Read(~/.claude/cc-playbooks/**)';
+  const home = freshHome({ permissions: { allow: [mine, 'Bash(ls *)'] } });
+  run(home);
+  run(home);
+  assert.deepEqual(settingsOf(home).permissions.allow, [mine, 'Bash(ls *)', 'Read(~/.claude/mods/cc-copilot/playbooks/**)']);
+  run(home, ['--uninstall']);
+  assert.deepEqual(settingsOf(home).permissions.allow, [mine, 'Bash(ls *)']);
+});
+
 test('已有手写的同名规则章节时不重复插入；--no-claude-md 完全不碰 CLAUDE.md', () => {
   const md = '## 执行方式（少等待、看得见、及时换路）\n- 我自己的写法\n';
   const home = freshHome({}, md);
